@@ -201,14 +201,24 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
 
   // Routes available on sealed / TTL-expired sessions for draining
   if (rest === '' && req.method === 'DELETE') {
+    s.reaping = true
+    clearTimeout(s.gcTimer)
+    s.gcTimer = undefined
     if (searchParams.get('sealed') === '1') {
-      await sealSession(s)
-      deleteSession(s)
+      try {
+        await sealSession(s)
+      } finally {
+        deleteSession(s)
+      }
       return json(res, 200, { deleted: true })
     }
-    const snap = await sealSession(s)
-    const result = { state: snap.state, log: s.log.filter((e): e is V2Entry => !e.rec) }
-    deleteSession(s)
+    let result: { state: unknown; log: V2Entry[] }
+    try {
+      const snap = await sealSession(s)
+      result = { state: snap.state, log: s.log.filter((e): e is V2Entry => !e.rec) }
+    } finally {
+      deleteSession(s)
+    }
     return json(res, 200, result)
   }
 

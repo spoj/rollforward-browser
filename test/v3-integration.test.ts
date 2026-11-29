@@ -325,6 +325,7 @@ test('TTL expiry immediately reclaims non-audit sessions without consuming seale
   assert.deepEqual(listed, [], 'expired non-audit sessions are immediately removed from sessions map')
   for (const id of nonAuditIds) {
     assert.equal((await ttlApi('GET', `/sessions/${id}/log?after=0`)).status, 404, 'expired non-audit session is gone')
+    assert.equal((await ttlApi('DELETE', `/sessions/${id}`)).status, 404, 'DELETE after non-audit TTL expiry returns 404')
   }
   assert.equal(ttlLeftovers(), '', 'containers and dirs cleaned up for expired non-audit sessions')
 
@@ -339,7 +340,14 @@ test('TTL expiry immediately reclaims non-audit sessions without consuming seale
   assert.equal(a1.status, 201)
   assert.equal(a2.status, 201)
 
-  await new Promise(r => setTimeout(r, 1500))
+  let audited: any[] = []
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 150))
+    audited = (await ttlApi('GET', '/sessions')).body
+    if (audited.length === 2 && audited.every(s => s.closed === true)) break
+  }
+  assert.equal(audited.length, 2, 'both audited sessions remain listed for post-TTL drain')
+  assert.ok(audited.every(s => s.closed === true), 'both audited sessions sealed after TTL expiry')
   for (const id of [a1.body.id, a2.body.id]) {
     assert.equal((await ttlApi('GET', `/sessions/${id}/page`)).status, 410, 'expired audit session is sealed')
     assert.equal((await ttlApi('GET', `/sessions/${id}/log?after=0`)).status, 200, 'expired audit session retains log for drain')
@@ -354,4 +362,52 @@ test('TTL expiry immediately reclaims non-audit sessions without consuming seale
   assert.equal(reopened.status, 201)
   assert.equal((await ttlApi('DELETE', `/sessions/${reopened.body.id}?sealed=1`)).status, 200)
   assert.equal(ttlLeftovers(), '')
+})
+
+test('concurrent DELETE / POST /seal during sealing returns 410 instead of corrupted empty snapshot, then 404', async () => {
+  // 1. Two concurrent DELETE /sessions/:id requests
+  const opened1 = await api('POST', '/sessions', { site })
+  assert.equal(opened1.status, 201)
+  const id1 = opened1.body.id
+  assert.equal((await api('GET', `/sessions/${id1}/page`)).status, 200)
+
+  const [d1, d2] = await Promise.all([
+    api('DELETE', `/sessions/${id1}`),
+    api('DELETE', `/sessions/${id1}`),
+  ])
+  const delResponses = [d1, d2]
+  const okDel = delResponses.find(r => r.status === 200)
+  const rejectedDel = delResponses.find(r => r.status === 410)
+  assert.ok(okDel, `expected one 200 DELETE, got statuses ${delResponses.map(r => r.status)}`)
+  assert.ok(rejectedDel, `expected one 410 concurrent DELETE, got statuses ${delResponses.map(r => r.status)}`)
+  assert.notEqual(okDel.body.state, null, 'winning DELETE returns intact storage state')
+  assert.ok(Array.isArray(okDel.body.log) && okDel.body.log.length > 0, 'winning DELETE returns intact log')
+  assert.equal((await api('DELETE', `/sessions/${id1}`)).status, 404, 'subsequent DELETE returns 404')
+
+  // 2. DELETE in flight raced by POST /seal and DELETE ?sealed=1
+  const opened2 = await api('POST', '/sessions', { site })
+  assert.equal(opened2.status, 201)
+  const id2 = opened2.body.id
+  assert.equal((await api('GET', `/sessions/${id2}/page`)).status, 200)
+
+  const delPromise = api('DELETE', `/sessions/${id2}`)
+  // Wait briefly until DELETE is in flight (server marks session as closed/reaping synchronously before awaiting seal)
+  for (let i = 0; i < 40; i++) {
+    const list = (await api('GET', '/sessions')).body as Array<{ id: string; closed: boolean }>
+    const entry = list.find(s => s.id === id2)
+    if (!entry || entry.closed) break
+    await new Promise(r => setTimeout(r, 5))
+  }
+  const [sealRace, sealedDelRace, delRes] = await Promise.all([
+    api('POST', `/sessions/${id2}/seal`),
+    api('DELETE', `/sessions/${id2}?sealed=1`),
+    delPromise,
+  ])
+  assert.equal(delRes.status, 200, 'in-flight DELETE succeeds with 200')
+  assert.notEqual(delRes.body.state, null, 'in-flight DELETE returns intact storage state')
+  assert.ok(Array.isArray(delRes.body.log) && delRes.body.log.length > 0, 'in-flight DELETE returns intact log')
+  assert.equal(sealRace.status, 410, 'concurrent POST /seal while DELETE is sealing gets 410')
+  assert.equal(sealedDelRace.status, 410, 'concurrent DELETE ?sealed=1 while DELETE is sealing gets 410')
+  assert.equal((await api('DELETE', `/sessions/${id2}`)).status, 404, 'subsequent DELETE returns 404')
+  assert.equal(leftovers(), '')
 })
