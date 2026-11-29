@@ -269,12 +269,89 @@ test('per-client sealed cap (503) isolates clients without cross-tenant eviction
   assert.equal(s3.status, 503)
   assert.equal((await capApi('GET', `/sessions/${s1.body.id}/log?after=0`, undefined, key1)).status, 200)
 
-  // Client 2 is completely unaffected and can open & TTL-expire its session
-  const c2s = await capApi('POST', '/sessions', { site: { hosts: [] }, ttl_s: 0.3 }, key2)
+  // Client 2 is completely unaffected and can open & TTL-expire its audited session
+  const c2s = await capApi('POST', '/sessions', { site: { hosts: [] }, audit: true, ttl_s: 0.3 }, key2)
   assert.equal(c2s.status, 201)
 
   // Wait for post-TTL GC (0.3s TTL + seal + 0.6s GC) -> ALL expired/sealed sessions are GC'd
   await new Promise(r => setTimeout(r, 2500))
   assert.equal((await capApi('GET', `/sessions/${c2s.body.id}/log?after=0`, undefined, key2)).status, 404, 'post-TTL GC reclaims all sessions')
   assert.equal((await capApi('GET', `/sessions/${s1.body.id}/log?after=0`, undefined, key1)).status, 404, 'post-seal GC reclaims sealed sessions')
+})
+
+test('TTL expiry immediately reclaims non-audit sessions without consuming sealed cap, while audit sessions keep post-TTL retention', async t => {
+  const ttlPort = 8803
+  const ttlSvc = spawn('node', ['--import', './test/resolve.ts', 'src/server.ts'], {
+    env: {
+      ...process.env,
+      BROWSER_PORT: String(ttlPort),
+      BROWSER_KEYS: `c1:${key1}`,
+      BROWSER_BLOCKLISTS: '',
+      BROWSER_MAX_SEALED_PER_CLIENT: '2',
+      BROWSER_POST_TTL_GC_MS: '60000',
+      NODE_EXTRA_CA_CERTS: `${tmp}/ca.pem`,
+    },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  t.after(() => ttlSvc.kill())
+  await Promise.race([once(ttlSvc.stdout!, 'data'), once(ttlSvc, 'exit').then(() => { throw new Error('ttl service exited') })])
+
+  const ttlApi = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${ttlPort}${path}`, {
+      method,
+      headers: auth(key1),
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    return { status: res.status, body: await res.json() }
+  }
+  const ttlLeftovers = () =>
+    execFileSync('podman', ['ps', '-a', '-q', '--filter', `label=rollforward-browser=${ttlPort}`]).toString().trim() +
+    fs.readdirSync(`${os.tmpdir()}/rollforward-browser-${ttlPort}`).join(' ')
+
+  // Open 3 non-audit sessions (> maxSealedPerClient = 2) with short TTL; all should be reclaimed immediately on expiry
+  const nonAuditIds: string[] = []
+  for (let i = 0; i < 3; i++) {
+    const opened = await ttlApi('POST', '/sessions', { site: { hosts: [] }, ttl_s: 0.2 })
+    assert.equal(opened.status, 201, `non-audit session ${i + 1} opens`)
+    nonAuditIds.push(opened.body.id)
+  }
+
+  // Wait for TTL expiry + seal/reclaim (well below the 60s post-TTL GC window)
+  let listed: any[] = [{ pending: true }]
+  for (let i = 0; i < 30 && listed.length > 0; i++) {
+    await new Promise(r => setTimeout(r, 150))
+    listed = (await ttlApi('GET', '/sessions')).body
+  }
+  assert.deepEqual(listed, [], 'expired non-audit sessions are immediately removed from sessions map')
+  for (const id of nonAuditIds) {
+    assert.equal((await ttlApi('GET', `/sessions/${id}/log?after=0`)).status, 404, 'expired non-audit session is gone')
+  }
+  assert.equal(ttlLeftovers(), '', 'containers and dirs cleaned up for expired non-audit sessions')
+
+  // Subsequent opens are NOT blocked with 503 because expired non-audit sessions did not consume maxSealedPerClient
+  const followUp = await ttlApi('POST', '/sessions', { site: { hosts: [] } })
+  assert.equal(followUp.status, 201, 'non-audit TTL expiry does not count toward maxSealedPerClient')
+  assert.equal((await ttlApi('DELETE', `/sessions/${followUp.body.id}?sealed=1`)).status, 200)
+
+  // Audited sessions past TTL MUST keep their sealed window for drain/reap (and count toward maxSealedPerClient)
+  const a1 = await ttlApi('POST', '/sessions', { site: { hosts: [] }, audit: true, ttl_s: 0.2 })
+  const a2 = await ttlApi('POST', '/sessions', { site: { hosts: [] }, audit: true, ttl_s: 0.2 })
+  assert.equal(a1.status, 201)
+  assert.equal(a2.status, 201)
+
+  await new Promise(r => setTimeout(r, 1500))
+  for (const id of [a1.body.id, a2.body.id]) {
+    assert.equal((await ttlApi('GET', `/sessions/${id}/page`)).status, 410, 'expired audit session is sealed')
+    assert.equal((await ttlApi('GET', `/sessions/${id}/log?after=0`)).status, 200, 'expired audit session retains log for drain')
+  }
+  assert.equal((await ttlApi('POST', '/sessions', { site: { hosts: [] } })).status, 503, 'expired audit sessions still count toward maxSealedPerClient')
+
+  // Draining and deleting frees the slots
+  assert.deepEqual((await ttlApi('DELETE', `/sessions/${a1.body.id}?sealed=1`)).body, { deleted: true })
+  assert.deepEqual((await ttlApi('DELETE', `/sessions/${a2.body.id}?sealed=1`)).body, { deleted: true })
+  assert.equal((await ttlApi('GET', `/sessions/${a1.body.id}/log?after=0`)).status, 404)
+  const reopened = await ttlApi('POST', '/sessions', { site: { hosts: [] } })
+  assert.equal(reopened.status, 201)
+  assert.equal((await ttlApi('DELETE', `/sessions/${reopened.body.id}?sealed=1`)).status, 200)
+  assert.equal(ttlLeftovers(), '')
 })

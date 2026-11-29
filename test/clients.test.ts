@@ -48,7 +48,7 @@ test('each client sees, uses and collects only its own sessions, including close
     assert.equal((await api(key, 'GET', '/drained')).status, 503)
   }
   for (const [i, result] of opened.entries()) assert.equal((await api(keys[i], 'DELETE', `/sessions/${result.body.id}`)).status, 200)
-  const expired = await api(keys[0], 'POST', '/sessions', { site: { hosts: [] }, ttl_s: 0.01 })
+  const expired = await api(keys[0], 'POST', '/sessions', { site: { hosts: [] }, audit: true, ttl_s: 0.01 })
   await new Promise(r => setTimeout(r, 1500))
   assert.equal((await api(keys[0], 'GET', `/sessions/${expired.body.id}/page`)).status, 410)
   assert.equal((await api(keys[1], 'GET', `/sessions/${expired.body.id}/log`)).status, 404)

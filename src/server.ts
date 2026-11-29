@@ -35,6 +35,7 @@ type Session = BrowserSession & {
   timer?: NodeJS.Timeout
   gcTimer?: NodeJS.Timeout
   closing?: Promise<SealSnapshot>
+  reaping?: boolean
 }
 const sessions = new Map<string, Session>()
 
@@ -51,18 +52,27 @@ const body = async (req: http.IncomingMessage) => Buffer.concat(await req.toArra
 const names = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^(\*\.)?[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
 const exactNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
 
+const deleteSession = (s: Session) => {
+  clearTimeout(s.timer)
+  s.timer = undefined
+  clearTimeout(s.gcTimer)
+  s.gcTimer = undefined
+  s.reclaim()
+  sessions.delete(s.id)
+}
+
 const sealSession = (s: Session, scheduleGc = false): Promise<SealSnapshot> => {
   clearTimeout(s.timer)
+  s.timer = undefined
   if (!s.closing) {
     s.closing = s.seal()
   }
-  if (scheduleGc && !s.gcTimer) {
+  if (scheduleGc && !s.reaping && !s.gcTimer) {
     void s.closing.then(() => {
-      if (!sessions.has(s.id) || s.gcTimer) return
+      if (!sessions.has(s.id) || s.reaping || s.gcTimer) return
       s.gcTimer = setTimeout(() => {
         if (!sessions.has(s.id) || !s.isSealed()) return
-        s.reclaim()
-        sessions.delete(s.id)
+        deleteSession(s)
       }, postTtlGcMs)
       s.gcTimer.unref()
     }).catch(() => {})
@@ -95,7 +105,7 @@ function validateAuditV2(raw: unknown): AuditV2Config {
 function checkSealedCap(clientName: string) {
   let count = 0
   for (const s of sessions.values()) {
-    if (s.client === clientName && s.closing) count++
+    if (s.client === clientName && s.closing && !s.reaping) count++
   }
   if (count >= maxSealedPerClient) {
     throw fail(503, 'too many sealed undrained sessions')
@@ -134,14 +144,25 @@ async function open(spec: any, client: typeof clients[number]) {
     await s.start(spec.state, `ws://${host}:${port}/sessions/${id}/cdp`, { authorization: `Bearer ${client.key}` })
   } catch (e) {
     sessions.delete(id)
-    await sealSession(s)
-    s.reclaim()
+    try {
+      await sealSession(s)
+    } finally {
+      deleteSession(s)
+    }
     throw e
   }
   const ttl = (spec.ttl_s ?? 3600) * 1000
   s.expires = Date.now() + ttl
   s.timer = setTimeout(() => {
-    sealSession(s, true).catch(e => console.error(`sealing ${id}:`, e))
+    s.timer = undefined
+    if (s.audit) {
+      sealSession(s, true).catch(e => console.error(`sealing ${id}:`, e))
+      return
+    }
+    s.reaping = true
+    sealSession(s)
+      .catch(e => console.error(`sealing ${id}:`, e))
+      .finally(() => deleteSession(s))
   }, ttl)
   return {
     id,
@@ -176,20 +197,18 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   const [, id, rest] = pathname.match(/^\/sessions\/([^/]+)(.*)$/) ?? []
   const s = sessions.get(id)
   if (!s || s.client !== client.name) throw fail(404, 'no such session')
+  if (s.reaping) throw fail(410, 'session closed')
 
   // Routes available on sealed / TTL-expired sessions for draining
   if (rest === '' && req.method === 'DELETE') {
-    clearTimeout(s.gcTimer)
     if (searchParams.get('sealed') === '1') {
       await sealSession(s)
-      s.reclaim()
-      sessions.delete(id)
+      deleteSession(s)
       return json(res, 200, { deleted: true })
     }
     const snap = await sealSession(s)
     const result = { state: snap.state, log: s.log.filter((e): e is V2Entry => !e.rec) }
-    s.reclaim()
-    sessions.delete(id)
+    deleteSession(s)
     return json(res, 200, result)
   }
 

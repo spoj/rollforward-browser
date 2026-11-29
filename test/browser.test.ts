@@ -456,8 +456,8 @@ test("a watcher asks only for the tabs and a screencast of one: anything else, s
   await api('DELETE', `/sessions/${body.id}`)
 })
 
-test('a session past its ttl is closed and keeps its result until collected', async () => {
-  const { body } = await api('POST', '/sessions', { site, state: signedIn, ttl_s: 1 })
+test('an audited session past its ttl is closed and keeps its result until collected', async () => {
+  const { body } = await api('POST', '/sessions', { site, state: signedIn, audit: true, ttl_s: 1 })
   await new Promise(r => setTimeout(r, 2500))
   assert.equal((await api('GET', `/sessions/${body.id}/screenshot`)).status, 410)
   assert.equal((await api('GET', `/sessions/${body.id}/log`)).status, 200)
