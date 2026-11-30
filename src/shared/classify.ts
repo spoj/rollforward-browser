@@ -9,6 +9,7 @@ import {
   scrubStructuralKey,
   scrubText,
   truncateUtf8HeadTail,
+  REDACTED,
   REDACT_V,
 } from './redact.ts'
 
@@ -101,7 +102,9 @@ export function parseSemanticMethods(
     const rawVal = headers[name]
     if (rawVal === undefined) continue
     const joined = Array.isArray(rawVal) ? rawVal.join(',') : rawVal
-    hdr[name] = scrubText(truncateUtf8HeadTail(joined, 256)).text
+    const scrubbed = scrubText(joined).text
+    const safeHdr = scrubbed === joined && isSensitiveValue(joined.trim()) ? REDACTED : scrubbed
+    hdr[name] = truncateUtf8HeadTail(safeHdr, 256)
 
     const parts = joined.split(',').map(p => p.trim().toUpperCase())
     if (!parts.length) {
@@ -1153,12 +1156,24 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       const allRawActions: unknown[] = []
       let sawFormActionsField = false
 
+      const MAX_E1_NEST_DEPTH = 4
       const inspectE1Unit = (unit: Record<string, unknown>): boolean => {
-        const containers: Record<string, unknown>[] = [unit]
-        for (const subKey of ['actionRequest', 'formRequest'] as const) {
-          if (subKey in unit && unit[subKey] !== undefined) {
-            if (isPlainRecord(unit[subKey])) containers.push(unit[subKey] as Record<string, unknown>)
-            else malformedE1Action = true
+        const containers: Record<string, unknown>[] = []
+        const seen = new Set<Record<string, unknown>>([unit])
+        const queue: Array<{ rec: Record<string, unknown>; depth: number }> = [{ rec: unit, depth: 0 }]
+        while (queue.length > 0) {
+          const { rec, depth } = queue.shift()!
+          containers.push(rec)
+          for (const subKey of ['actionRequest', 'formRequest'] as const) {
+            if (Object.hasOwn(rec, subKey) && rec[subKey] !== undefined) {
+              const sub = rec[subKey]
+              if (!isPlainRecord(sub) || depth >= MAX_E1_NEST_DEPTH || seen.has(sub)) {
+                malformedE1Action = true
+              } else {
+                seen.add(sub)
+                queue.push({ rec: sub, depth: depth + 1 })
+              }
+            }
           }
         }
         let hasUsableField = false
@@ -1208,8 +1223,12 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
                 if (!isPlainRecord(a)) { malformedE1Action = true; continue }
                 const cmd = a.command
                 if (typeof cmd !== 'string' || !cmd.trim()) { malformedE1Action = true; continue }
+                const trimmedCmd = cmd.trim()
+                if (cmd !== trimmedCmd || !STRUCT_IDENT_RE.test(cmd)) {
+                  malformedE1Action = true
+                }
                 hasUsableField = true
-                if (E1_MUTATING_FORM_COMMANDS.has(cmd.toLowerCase())) {
+                if (E1_MUTATING_FORM_COMMANDS.has(trimmedCmd.toLowerCase())) {
                   unitMutates = true
                   hasMutatingFormAction = true
                 }

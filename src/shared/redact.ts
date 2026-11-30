@@ -28,12 +28,12 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const BASE64_HEX_RE = /^[A-Za-z0-9+/=_-]+$/
 
 export const SECRET_PATTERNS: RegExp[] = [
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/=._-]{8,}/gi,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
-  /\bsk-[A-Za-z0-9_-]{20,}\b/g,
-  /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+  /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}\b/g,
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}\b/g,
+  /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}\b/g,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
   /((?:^|[?&])sig=)[A-Za-z0-9%+/=]{20,}/gi,
 ]
@@ -280,17 +280,21 @@ export function scrubStructuralKey(k: string): string {
   return isDataLikeKey(k) ? '<key>' : k
 }
 
+const setOwnProp = (obj: Record<string, string>, key: string, value: string): void => {
+  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
+}
+
 export function buildBodyShape(value: unknown, maxDepth = 6, maxPaths = 64): Record<string, string> {
   const shape: Record<string, string> = {}
   let count = 0
 
   const add = (path: string, type: string) => {
-    if (path in shape) {
-      if (shape[path] !== type) shape[path] = 'mixed'
+    if (Object.hasOwn(shape, path)) {
+      if (shape[path] !== type) setOwnProp(shape, path, 'mixed')
       return
     }
     if (count >= maxPaths) return
-    shape[path] = type
+    setOwnProp(shape, path, type)
     count++
   }
 
@@ -372,14 +376,14 @@ export function buildFormBodyShape(raw: string, maxPaths = 64): Record<string, s
   const shape: Record<string, string> = {}
   let count = 0
   for (const p of pairs(raw)) {
-    if (!p.raw || count >= maxPaths) continue
-    const k = scrubStructuralKey(p.key)
+    if (!p.raw) continue
+    const k = p.hasEq ? scrubStructuralKey(p.key) : '<valueless>'
     const t = p.val === '' ? 'empty' : NUMERIC_RE.test(p.val) ? 'number' : (p.val === 'true' || p.val === 'false') ? 'boolean' : 'string'
-    if (!(k in shape)) {
-      shape[k] = t
+    if (Object.hasOwn(shape, k)) {
+      if (shape[k] !== t) setOwnProp(shape, k, 'mixed')
+    } else if (count < maxPaths) {
+      setOwnProp(shape, k, t)
       count++
-    } else if (shape[k] !== t) {
-      shape[k] = 'mixed'
     }
   }
   return shape
@@ -432,19 +436,21 @@ export function truncateUtf8HeadTail(str: string, maxBytes: number, headBytes?: 
   return `${str.slice(0, headEnd)}${ellipsis}${str.slice(tailStart)}`
 }
 
+const isHighEntropyPathToken = (s: string): boolean =>
+  s.length >= 24 &&
+  !UUID_RE.test(s) &&
+  !ISO_DATE_RE.test(s) &&
+  BASE64_HEX_RE.test(s) &&
+  shannonEntropy(s) >= 4.0
+
 export function sanitizePath(pathname: string): string {
   return pathname.split('/').map(seg => {
-    if (!seg || seg.includes('[REDACTED')) return seg
+    if (!seg || seg === REDACTED_SEG || seg === REDACTED) return seg
     const dec = safeDecodeURIComponent(seg)
-    if (isSensitiveValue(dec)) return REDACTED_SEG
-    if (
-      dec.length >= 24 &&
-      !UUID_RE.test(dec) &&
-      !ISO_DATE_RE.test(dec) &&
-      BASE64_HEX_RE.test(dec) &&
-      shannonEntropy(dec) >= 4.0
-    ) {
-      return REDACTED_SEG
+    if (isSensitiveValue(dec) || isHighEntropyPathToken(dec)) return REDACTED_SEG
+    if (dec.includes('[REDACTED')) {
+      const stripped = dec.replace(/\[REDACTED(?::seg)?\]/g, '').replace(/^[_-]+|[_-]+$/g, '')
+      if (isHighEntropyPathToken(stripped)) return REDACTED_SEG
     }
     return seg
   }).join('/')
@@ -486,10 +492,26 @@ export function sanitizeUrl(
   const u = typeof raw === 'string' ? URL.parse(raw) : raw
   if (!u) {
     const rawStr = String(raw)
-    const qIdx = rawStr.indexOf('?')
-    const rawPrefix = qIdx >= 0 ? rawStr.slice(0, qIdx) : rawStr
-    const rawSearch = qIdx >= 0 ? rawStr.slice(qIdx) : ''
-    const scrubbedPrefix = scrubText(rawPrefix).text
+    const hashIdx = rawStr.indexOf('#')
+    const noFrag = hashIdx >= 0 ? rawStr.slice(0, hashIdx) : rawStr
+    const qIdx = noFrag.indexOf('?')
+    const rawPrefix = qIdx >= 0 ? noFrag.slice(0, qIdx) : noFrag
+    const rawSearch = qIdx >= 0 ? noFrag.slice(qIdx) : ''
+    let sanitizedPrefix: string
+    const schemeMatch = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.exec(rawPrefix)
+    if (schemeMatch) {
+      const proto = schemeMatch[0]
+      const rest = rawPrefix.slice(proto.length)
+      const slashIdx = rest.search(/[\/\\]/)
+      const rawAuth = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest
+      const rawPath = slashIdx >= 0 ? rest.slice(slashIdx) : ''
+      const atIdx = rawAuth.lastIndexOf('@')
+      const cleanAuth = atIdx >= 0 ? rawAuth.slice(atIdx + 1) : rawAuth
+      sanitizedPrefix = proto + cleanAuth + (rawPath ? sanitizePath(rawPath) : '')
+    } else {
+      sanitizedPrefix = sanitizePath(rawPrefix)
+    }
+    const scrubbedPrefix = scrubText(sanitizedPrefix).text
     const sq = rawSearch ? sanitizeQueryString(rawSearch) : ''
     return {
       url: truncateUtf8HeadTail(scrubbedPrefix + sq, maxLen),

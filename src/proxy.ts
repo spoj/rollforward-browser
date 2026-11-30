@@ -19,9 +19,11 @@ import {
   type SharedSafeRequestProjection,
 } from './extract.ts'
 import {
+  REDACTED,
   REDACT_V,
   SecretVault,
   isAuthUrl,
+  isSensitiveValue,
   sanitizeUrl,
   scrubDeep,
   scrubText,
@@ -194,7 +196,10 @@ function classifyMethod(method: string | undefined, headers: Record<string, stri
   let hdr = sem.hdr
   if (headers['soapaction'] !== undefined) {
     const raw = headers['soapaction']
-    hdr = { ...hdr, soapaction: scrubText(truncateUtf8HeadTail(Array.isArray(raw) ? raw.join(',') : raw, 256)).text }
+    const joined = Array.isArray(raw) ? raw.join(',') : raw
+    const scrubbed = scrubText(joined).text
+    const safeHdr = scrubbed === joined && isSensitiveValue(joined.trim()) ? REDACTED : scrubbed
+    hdr = { ...hdr, soapaction: truncateUtf8HeadTail(safeHdr, 256) }
   }
   return { ...sem, hdr, hasOverride: sem.hdr !== undefined }
 }
@@ -489,7 +494,7 @@ export function startProxy(
 
     const reqType = normalizeContentType(typeof hdrs['content-type'] === 'string' ? hdrs['content-type'] : undefined)
     const liveOrChanged = liveAtStart || isLiveNow() || (genAtStart !== undefined && liveGen?.() !== genAtStart)
-    const decodeRes = kind === 'http' && prefixBuf.length > 0 && !liveOrChanged
+    const decodeRes = kind === 'http' && prefixBuf.length > 0 && !liveOrChanged && !arrival.isAuth
       ? decompressPrefix(
           prefixBuf,
           typeof hdrs['content-encoding'] === 'string' ? hdrs['content-encoding'] : undefined,
