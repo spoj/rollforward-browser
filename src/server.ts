@@ -231,6 +231,7 @@ async function open(spec: any, client: typeof clients[number]) {
     await startupCleanupPromise
   }
   if (shuttingDown) throw fail(503, 'shutting down')
+  if (drainUntil > Date.now()) throw fail(503, 'updating: try again in a few minutes')
 
   const id = crypto.randomBytes(8).toString('hex')
   const s: Session = Object.assign(

@@ -354,8 +354,8 @@ export class BrowserSession {
       return rem
     }
     const raceDeadline = <T>(p: Promise<T>): Promise<T> => {
-      const rem = remaining()
       void p.catch(() => {})
+      const rem = remaining()
       let timer: NodeJS.Timeout | undefined
       return Promise.race([
         p,
