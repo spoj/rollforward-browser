@@ -436,12 +436,13 @@ export function truncateUtf8HeadTail(str: string, maxBytes: number, headBytes?: 
   return `${str.slice(0, headEnd)}${ellipsis}${str.slice(tailStart)}`
 }
 
-const isHighEntropyPathToken = (s: string): boolean =>
-  s.length >= 24 &&
-  !UUID_RE.test(s) &&
-  !ISO_DATE_RE.test(s) &&
-  BASE64_HEX_RE.test(s) &&
-  shannonEntropy(s) >= 4.0
+const HEX_RE = /^[0-9a-f]{32,}$/i
+
+const isHighEntropyPathToken = (s: string): boolean => {
+  if (s.length < 24 || UUID_RE.test(s) || ISO_DATE_RE.test(s) || !BASE64_HEX_RE.test(s)) return false
+  if (HEX_RE.test(s) && /[a-f]/i.test(s) && shannonEntropy(s) >= 3.0) return true
+  return shannonEntropy(s) >= 4.0
+}
 
 export function sanitizePath(pathname: string): string {
   return pathname.split('/').map(seg => {
