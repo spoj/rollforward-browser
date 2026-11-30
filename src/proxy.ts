@@ -113,6 +113,68 @@ export class ByteBudget {
   }
 }
 
+function createPrefixTee(
+  req: http.IncomingMessage,
+  byteBudget: ByteBudget,
+  hasPotentialBody: boolean,
+  prefixTimeoutMs: number,
+) {
+  const chunks: Buffer[] = []
+  const reasons: string[] = []
+  let len = 0, acquired = 0, totalBytes = 0
+  let frozen = !hasPotentialBody, complete = false, budgetHit = false, released = false
+  let transport: 'complete' | 'truncated' | 'not-read' = hasPotentialBody ? 'truncated' : 'not-read'
+  let prefixTimer: NodeJS.Timeout | undefined
+
+  const freeze = (isComplete: boolean, reason?: string) => {
+    if (frozen) return
+    frozen = true
+    clearTimeout(prefixTimer)
+    complete = isComplete
+    transport = isComplete ? 'complete' : 'truncated'
+    if (reason && !reasons.includes(reason)) reasons.push(reason)
+  }
+
+  if (hasPotentialBody) {
+    prefixTimer = setTimeout(() => freeze(false, 'prefix-timeout'), prefixTimeoutMs)
+    prefixTimer.unref()
+  }
+
+  req.on('data', (chunk: Buffer) => {
+    totalBytes += chunk.length
+    if (released) return
+    if (!hasPotentialBody && transport === 'not-read') {
+      frozen = false; complete = false; transport = 'truncated'
+    }
+    if (frozen) return
+    if (len >= MAX_PREFIX_BYTES) return freeze(false, '>64KiB')
+    const take = Math.min(chunk.length, MAX_PREFIX_BYTES - len)
+    if (!byteBudget.tryAcquire(take)) {
+      budgetHit = true
+      return freeze(false, 'budget')
+    }
+    acquired += take
+    chunks.push(Buffer.from(chunk.subarray(0, take)))
+    len += take
+    if (chunk.length > take) freeze(false, '>64KiB')
+    else if (len === MAX_PREFIX_BYTES) freeze(req.readableEnded, req.readableEnded ? undefined : '>=64KiB')
+  })
+  req.on('end', () => { if (!frozen) freeze(true) })
+
+  return {
+    get totalBytes() { return totalBytes },
+    takeAndRelease() {
+      if (!frozen) freeze(req.readableEnded)
+      const prefixBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+      released = true
+      clearTimeout(prefixTimer)
+      if (acquired > 0) { byteBudget.release(acquired); acquired = 0 }
+      chunks.length = 0
+      return { prefixBuf, bodyComplete: complete, transport, transportReasons: reasons, budgetHit }
+    },
+  }
+}
+
 export type ProxyV2Options = {
   siteName?: string
   auditV2?: AuditV2Config
@@ -246,8 +308,7 @@ export function startProxy(
   let refusedFullCount = 0
   let incompleteAtSeal = 0
   let droppedLateOutcomes = 0
-  let admissionStopped = false
-  let sealed = false
+  let gate: 'open' | 'stopped' | 'sealed' = 'open'
   const activeUpstreams = new Set<http.ClientRequest | net.Socket>()
   const activeTunnels = new Set<net.Socket>()
   const activeUpgradeSockets = new Set<net.Socket>()
@@ -273,7 +334,7 @@ export function startProxy(
     const proxyIp = proxy.hostname.replace(/^\[(.*)\]$/, '$1')
     const proxyServername = net.isIP(proxyIp) ? '' : proxy.hostname
     for (const [protocol, agent] of Object.entries(agents[2])) agent.createConnection = (connOpts, cb) => {
-      if (sealed || admissionStopped) {
+      if (gate !== 'open') {
         cb(new Error('rollforward-browser: session sealed'))
         return
       }
@@ -299,7 +360,7 @@ export function startProxy(
       connect.on('connect', (res, socket, head) => {
         clearTimeout(timer)
         cleanupConnect()
-        if (sealed || admissionStopped) {
+        if (gate !== 'open') {
           socket.on('error', () => socket.destroy())
           socket.destroy()
           finish(new Error('rollforward-browser: session sealed'))
@@ -388,15 +449,30 @@ export function startProxy(
   const isLateLive = (liveAtStart: boolean, genAtStart: number | undefined): boolean =>
     !liveAtStart && (isLiveNow() || (genAtStart !== undefined && liveGen?.() !== genAtStart))
 
-  const tryReserveSiteWrite = (): boolean => {
-    if (logBytes + (inflightSiteWrites + 1) * MAX_ENTRY_BYTES > maxLogBytes) return false
-    inflightSiteWrites++
-    return true
+  const scrubErr = (msg?: string) => (msg ? truncateUtf8HeadTail(scrubText(msg).text, 256) : undefined)
+
+  type SiteWriteReservation = { tryReserve: (needed: boolean) => boolean; consume: () => boolean }
+  const createSiteWriteReservation = (): SiteWriteReservation => {
+    let held = false
+    return {
+      tryReserve: needed => {
+        if (!needed) return true
+        if (logBytes + (inflightSiteWrites + 1) * MAX_ENTRY_BYTES > maxLogBytes) { refusedFullCount++; return false }
+        inflightSiteWrites++
+        return (held = true)
+      },
+      consume: () => {
+        if (!held) return false
+        held = false
+        inflightSiteWrites = Math.max(0, inflightSiteWrites - 1)
+        return true
+      },
+    }
   }
 
-  const appendV2Entry = (entryWithoutN: Omit<V2Entry, 'n'>, hadSiteWriteReservation = false): number | null => {
-    if (hadSiteWriteReservation) inflightSiteWrites = Math.max(0, inflightSiteWrites - 1)
-    if (sealed) return null
+  const appendV2Entry = (entryWithoutN: Omit<V2Entry, 'n'>, reservation?: SiteWriteReservation): number | null => {
+    const hadSiteWriteReservation = reservation?.consume() ?? false
+    if (gate === 'sealed') return null
 
     const draft: V2Entry = { n: cursorCounter + 1, ...entryWithoutN }
     const isSiteWrite = draft.isWrite && matches(site.hosts, extractAuthorityHost(draft.authority))
@@ -417,7 +493,7 @@ export function startProxy(
   }
 
   const appendLateOutcome = (rec: Omit<LateOutcomeEntry, 'n'>): void => {
-    if (sealed) return
+    if (gate === 'sealed') return
     const full = scrubDeep({ n: cursorCounter + 1, ...rec }, vault, { skipTopLevelKeys: true })
     const bytes = Buffer.byteLength(JSON.stringify(full), 'utf8')
     if (logBytes + bytes > maxLogBytes + 64 * 1024) {
@@ -429,68 +505,73 @@ export function startProxy(
     logBytes += bytes
   }
 
-  const buildProjection = (params: {
-    req: http.IncomingMessage
-    effectiveHeaders?: Record<string, string | string[] | undefined>
-    url: URL | null
-    seq: number
-    t: string
-    kind: 'http' | 'upgrade'
-    arrival: ReturnType<typeof classifyArrival>
-    liveAtStart: boolean
-    genAtStart?: number
-    httpCursorAtArrival: number
-    cdpCursorAtArrival: number
-    prefixBuf?: Buffer
-    bodyComplete?: boolean
-    transport?: 'complete' | 'truncated' | 'not-read'
-    transportReasons?: string[]
-    hasBody?: boolean
-    fallbackReason?: string
-  }): SafeRequestProjection => {
-    const { req, url, seq, t, kind, arrival, liveAtStart, genAtStart } = params
-    const hdrs = params.effectiveHeaders ?? req.headers
+  const captureArrival = (req: http.IncomingMessage, prepareOutbound = true) => {
+    const url = urlOf(req)
+    if (prepareOutbound) vault?.ingestRequestHeaders(req.headers)
+    const outboundSnap = prepareOutbound && url ? buildOutboundSnapshot(req, url) : undefined
+    return {
+      req,
+      startMs: performance.now(),
+      t: new Date().toISOString(),
+      url,
+      seq: ++seqCounter,
+      httpCursorAtArrival: cursorCounter,
+      cdpCursorAtArrival: opts?.getCdpCursor?.() ?? 0,
+      liveAtStart: isLiveNow(),
+      genAtStart: prepareOutbound ? liveGen?.() : undefined,
+      outboundSnap,
+      arrival: classifyArrival(req, url, outboundSnap?.headers),
+    }
+  }
+
+  const buildProjection = (
+    ctx: ReturnType<typeof captureArrival>,
+    extra: {
+      kind: 'http' | 'upgrade'
+      effectiveHeaders?: Record<string, string | string[] | undefined>
+      prefixBuf?: Buffer
+      bodyComplete?: boolean
+      transport?: 'complete' | 'truncated' | 'not-read'
+      transportReasons?: string[]
+      hasBody?: boolean
+      fallbackReason?: string
+    },
+  ): SafeRequestProjection => {
+    const { req, url, seq, t, arrival, liveAtStart, genAtStart } = ctx
+    const { kind } = extra
+    const hdrs = extra.effectiveHeaders ?? req.headers
     const sanUrl = url ? sanitizeUrl(url) : sanitizeUrl(req.url ?? '/')
     const dest = sanitizeDest(hdrs)
     const from = typeof hdrs.referer === 'string' && hdrs.referer ? sanitizeUrl(hdrs.referer).url : undefined
-    const prefixBuf = params.prefixBuf ?? Buffer.alloc(0)
-    const transport = params.transport ?? 'not-read'
-    const bodyComplete = params.bodyComplete ?? false
-    const isWrite = arrival.isWrite || (SAFE_METHODS.has(arrival.sem.wireMethod) && (Boolean(params.hasBody) || prefixBuf.length > 0))
+    const prefixBuf = extra.prefixBuf ?? Buffer.alloc(0)
+    const transport = extra.transport ?? 'not-read'
+    const bodyComplete = extra.bodyComplete ?? false
+    const isWrite = arrival.isWrite || (SAFE_METHODS.has(arrival.sem.wireMethod) && (Boolean(extra.hasBody) || prefixBuf.length > 0))
 
-    if (params.fallbackReason) {
+    const base = {
+      descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V,
+      surface: 'browser' as const, target: { site: siteName },
+      seq, t, kind,
+      scheme: sanUrl.scheme, authority: sanUrl.authority, path: sanUrl.path, url: sanUrl.url,
+      method: arrival.sem.wireMethod, effectiveMethod: arrival.sem.effectiveMethod, methodSource: arrival.sem.methodSource,
+      isWrite,
+      ...(arrival.sem.hdr && { hdr: arrival.sem.hdr }),
+      ...(arrival.sem.hdrConflict && { hdrConflict: true as const }),
+      ...(arrival.sem.invalidOrConflictingOverride && { overrideInvalid: true as const }),
+      ...(arrival.sem.attemptedDowngrade && { overrideDowngrade: true as const }),
+      ...(dest && { dest }),
+      ...(from && { from }),
+      ...(arrival.declaredBytes !== undefined && { declaredBytes: arrival.declaredBytes }),
+      cdpCursor: ctx.cdpCursorAtArrival, httpCursor: ctx.httpCursorAtArrival,
+      ...(liveAtStart && { live: true as const }),
+    }
+
+    if (extra.fallbackReason) {
       return {
-        descV: DESC_V,
-        redactV: REDACT_V,
-        extractorV: EXTRACTOR_V,
-        surface: 'browser',
-        target: { site: siteName },
-        seq,
-        t,
-        kind,
-        scheme: sanUrl.scheme,
-        authority: sanUrl.authority,
-        path: sanUrl.path,
-        url: sanUrl.url,
-        method: arrival.sem.wireMethod,
-        effectiveMethod: arrival.sem.effectiveMethod,
-        methodSource: arrival.sem.methodSource,
-        isWrite,
-        ...(arrival.sem.hdr && { hdr: arrival.sem.hdr }),
-        ...(arrival.sem.hdrConflict && { hdrConflict: true as const }),
-        ...(arrival.sem.invalidOrConflictingOverride && { overrideInvalid: true as const }),
-        ...(arrival.sem.attemptedDowngrade && { overrideDowngrade: true as const }),
-        ...(dest && { dest }),
-        ...(from && { from }),
-        ...(arrival.declaredBytes !== undefined && { declaredBytes: arrival.declaredBytes }),
-        prefixBytes: 0,
-        bodyComplete: false,
-        decodeComplete: false,
-        completeness: { transport: 'not-read', decode: 'none', extract: 'none', reasons: [params.fallbackReason] },
+        ...base,
+        prefixBytes: 0, bodyComplete: false, decodeComplete: false,
+        completeness: { transport: 'not-read', decode: 'none', extract: 'none', reasons: [extra.fallbackReason] },
         actions: kind === 'upgrade' ? [{ family: 'upgrade', op: 'upgrade:websocket', resource: sanUrl.path, coverage: 'complete' }] : [],
-        cdpCursor: params.cdpCursorAtArrival,
-        httpCursor: params.httpCursorAtArrival,
-        ...(liveAtStart && { live: true as const }),
       }
     }
 
@@ -518,37 +599,15 @@ export function startProxy(
       decodeResult: decodeRes,
       bodyComplete: transport === 'complete' && bodyComplete,
       transport,
-      transportReasons: params.transportReasons ?? [],
+      transportReasons: extra.transportReasons ?? [],
       isWrite,
       isAuth: arrival.isAuth,
       isLive: liveOrChanged,
     })
 
     return {
-      descV: DESC_V,
-      redactV: REDACT_V,
-      extractorV: EXTRACTOR_V,
-      surface: 'browser',
-      target: { site: siteName },
-      seq,
-      t,
-      kind,
-      scheme: sanUrl.scheme,
-      authority: sanUrl.authority,
-      path: sanUrl.path,
-      url: sanUrl.url,
-      method: arrival.sem.wireMethod,
-      effectiveMethod: arrival.sem.effectiveMethod,
-      methodSource: arrival.sem.methodSource,
-      isWrite,
-      ...(arrival.sem.hdr && { hdr: arrival.sem.hdr }),
-      ...(arrival.sem.hdrConflict && { hdrConflict: true as const }),
-      ...(arrival.sem.invalidOrConflictingOverride && { overrideInvalid: true as const }),
-      ...(arrival.sem.attemptedDowngrade && { overrideDowngrade: true as const }),
-      ...(dest && { dest }),
-      ...(from && { from }),
+      ...base,
       ...(reqType && { reqType }),
-      ...(arrival.declaredBytes !== undefined && { declaredBytes: arrival.declaredBytes }),
       prefixBytes: prefixBuf.length,
       bodyComplete: transport === 'complete' && bodyComplete,
       decodeComplete: extracted.decodeComplete,
@@ -557,196 +616,107 @@ export function startProxy(
       ...(extracted.bodyShape && { bodyShape: extracted.bodyShape }),
       ...(extracted.graphqlOp && { graphqlOp: extracted.graphqlOp }),
       ...(extracted.dupKeys && { dupKeys: true as const }),
-      cdpCursor: params.cdpCursorAtArrival,
-      httpCursor: params.httpCursorAtArrival,
-      ...(liveAtStart && { live: true as const }),
       ...(extracted.reqTrunc && { reqTrunc: true as const }),
       ...(extracted.reqOmitted && { reqOmitted: extracted.reqOmitted }),
     }
   }
 
   const forward = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (admissionStopped || sealed) {
+    if (gate !== 'open') {
       res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: session sealed\n')
       return
     }
-    const startMs = performance.now()
-    const t = new Date().toISOString()
-    const url = urlOf(req)
-    const seq = ++seqCounter
-    const httpCursorAtArrival = cursorCounter
-    const cdpCursorAtArrival = opts?.getCdpCursor?.() ?? 0
-    const liveAtStart = isLiveNow()
-    const genAtStart = liveGen?.()
-
-    vault?.ingestRequestHeaders(req.headers)
-    const outboundSnap = url ? buildOutboundSnapshot(req, url) : undefined
-    const arrival = classifyArrival(req, url, outboundSnap?.headers)
+    const ctx = captureArrival(req)
+    const { startMs, url, seq, liveAtStart, genAtStart, outboundSnap, arrival } = ctx
 
     const blocked = check(url)
     if (blocked) {
-      const safe = buildProjection({
-        req, url, seq, t, kind: 'http', arrival, liveAtStart, genAtStart,
-        httpCursorAtArrival, cdpCursorAtArrival,
-      })
+      const safe = buildProjection(ctx, { kind: 'http' })
       appendV2Entry({ ...safe, status: 403, blocked, dispatch: 'not_dispatched', ms: Math.round(performance.now() - startMs) })
       res.writeHead(403, { 'content-type': 'text/plain' }).end(`rollforward-browser: ${blocked}: ${req.method} ${url?.href ?? req.url}\n`)
       return
     }
 
-    let reserved = false
-    if (arrival.isWrite && isSiteHost(url)) {
-      if (!tryReserveSiteWrite()) {
-        refusedFullCount++
-        res.writeHead(403, { 'content-type': 'application/json', connection: 'close' }).end(JSON.stringify({ error: 'audit log full' }))
-        return
-      }
-      reserved = true
+    const reservation = createSiteWriteReservation()
+    if (!reservation.tryReserve(arrival.isWrite && isSiteHost(url))) {
+      res.writeHead(403, { 'content-type': 'application/json', connection: 'close' }).end(JSON.stringify({ error: 'audit log full' }))
+      return
     }
 
-    // 1. Bounded 64 KiB prefix tee
-    const teeChunks: Buffer[] = []
-    let teeLen = 0
-    let teeAcquired = 0
-    let teeFrozen = !arrival.hasPotentialBody
-    let teeComplete = false
-    let teeTransport: 'complete' | 'truncated' | 'not-read' = arrival.hasPotentialBody ? 'truncated' : 'not-read'
-    const teeReasons: string[] = []
-    let totalReqBytes = 0
-    let budgetHit = false
-    let prefixTimer: NodeJS.Timeout | undefined
-
-    const releaseTee = () => {
-      clearTimeout(prefixTimer)
-      if (teeAcquired > 0) {
-        byteBudget.release(teeAcquired)
-        teeAcquired = 0
-      }
-      teeChunks.length = 0
-    }
-
-    const freezeTee = (complete: boolean, reason?: string) => {
-      if (teeFrozen) return
-      teeFrozen = true
-      clearTimeout(prefixTimer)
-      teeComplete = complete
-      teeTransport = complete ? 'complete' : 'truncated'
-      if (reason && !teeReasons.includes(reason)) teeReasons.push(reason)
-    }
-
-    if (arrival.hasPotentialBody) {
-      prefixTimer = setTimeout(() => freezeTee(false, 'prefix-timeout'), prefixTimeoutMs)
-      prefixTimer.unref()
-    }
-
-    req.on('data', (chunk: Buffer) => {
-      totalReqBytes += chunk.length
-      if (!arrival.hasPotentialBody && teeTransport === 'not-read') {
-        teeFrozen = false
-        teeComplete = false
-        teeTransport = 'truncated'
-      }
-      if (teeFrozen) return
-      if (teeLen >= MAX_PREFIX_BYTES) return freezeTee(false, '>64KiB')
-      const take = Math.min(chunk.length, MAX_PREFIX_BYTES - teeLen)
-      if (!byteBudget.tryAcquire(take)) {
-        budgetHit = true
-        return freezeTee(false, 'budget')
-      }
-      teeAcquired += take
-      teeChunks.push(Buffer.from(chunk.subarray(0, take)))
-      teeLen += take
-      if (chunk.length > take) freezeTee(false, '>64KiB')
-      else if (teeLen === MAX_PREFIX_BYTES) freezeTee(req.readableEnded, req.readableEnded ? undefined : '>=64KiB')
-    })
-    req.on('end', () => { if (!teeFrozen) freezeTee(true) })
-
-    // 2. Dispatch upstream + single synchronous finalize-once path + seal hook
-    let resBytes = 0
-    let status = 0
-    let resType: string | undefined
-    let headerMs: number | undefined
-    let errorMsg: string | undefined
-    let committed = false
+    const tee = createPrefixTee(req, byteBudget, arrival.hasPotentialBody, prefixTimeoutMs)
+    let resBytes = 0, status = 0
+    let resType: string | undefined, headerMs: number | undefined, errorMsg: string | undefined
+    let life: 'inflight' | 'committedEarly' | 'done' = 'inflight'
     let emittedN: number | null = null
-    let timedOutStream = false
     let reqDone = req.readableEnded || !arrival.hasPotentialBody
     let resDone = false
-    let lateEmitted = false
 
-    const finalizeOnce = (extra: { incomplete?: true; forceDispatch?: 'unknown' }) => {
-      if (committed) return
-      committed = true
+    const commit = (extra: { incomplete?: true; dispatch?: 'unknown' }) => {
       clearTimeout(streamTimer)
       activeInFlight.delete(seq)
-      if (!teeFrozen) freezeTee(req.readableEnded)
-      const prefixBuf = teeChunks.length === 1 ? teeChunks[0] : Buffer.concat(teeChunks)
-      releaseTee()
-      const safe = buildProjection({
-        req, effectiveHeaders: outboundSnap?.headers, url, seq, t, kind: 'http',
-        arrival, liveAtStart, genAtStart, httpCursorAtArrival, cdpCursorAtArrival,
-        prefixBuf, bodyComplete: teeComplete, transport: teeTransport, transportReasons: teeReasons,
-        hasBody: totalReqBytes > 0,
-      })
-      if (budgetHit && safe.isWrite && (!safe.reqOmitted || safe.reqOmitted === 'policy-profile')) {
-        safe.reqOmitted = 'budget'
-      }
-      const lateLive = isLateLive(liveAtStart, genAtStart)
-      const scrubbedErr = errorMsg ? truncateUtf8HeadTail(scrubText(errorMsg).text, 256) : undefined
-      const ownRes = reserved
-      reserved = false
+      const { budgetHit, ...teeSnap } = tee.takeAndRelease()
+      const safe = buildProjection(ctx, { kind: 'http', effectiveHeaders: outboundSnap?.headers, ...teeSnap, hasBody: tee.totalBytes > 0 })
+      if (budgetHit && safe.isWrite && (!safe.reqOmitted || safe.reqOmitted === 'policy-profile')) safe.reqOmitted = 'budget'
+      const scrubbedErr = scrubErr(errorMsg)
       emittedN = appendV2Entry({
         ...safe,
         status,
         ...(scrubbedErr && { error: scrubbedErr }),
         ...(resType && { resType }),
-        reqBytes: totalReqBytes,
+        reqBytes: tee.totalBytes,
         resBytes,
         ...(headerMs !== undefined && { headerMs }),
         ms: Math.round(performance.now() - startMs),
-        dispatch: extra.forceDispatch ?? 'dispatched',
-        ...(lateLive && { liveAtEnd: true as const }),
+        dispatch: extra.dispatch ?? 'dispatched',
+        ...(isLateLive(liveAtStart, genAtStart) && { liveAtEnd: true as const }),
         ...(extra.incomplete && { incomplete: true as const }),
-      }, ownRes)
+      }, reservation)
     }
 
-    const emitLate = (incomplete?: true) => {
-      if (!timedOutStream || !committed || emittedN === null || lateEmitted || sealed) return
-      lateEmitted = true
-      const scrubbedErr = errorMsg ? truncateUtf8HeadTail(scrubText(errorMsg).text, 256) : undefined
-      appendLateOutcome({
-        rec: 'http_end',
-        ref: emittedN,
-        t: new Date().toISOString(),
-        ...(status > 0 && { status }),
-        reqBytes: totalReqBytes,
-        resBytes,
-        ms: Math.round(performance.now() - startMs),
-        ...(scrubbedErr && { error: scrubbedErr }),
-        ...(incomplete && { incomplete: true as const }),
-      })
-    }
-
-    const tryComplete = () => {
-      if (reqDone && resDone) {
-        if (!committed) finalizeOnce({})
-        else emitLate()
+    const settle = (o: { status?: number; error?: string; incomplete?: true; lateIncomplete?: true; dispatch?: 'unknown' }) => {
+      reqDone = true
+      resDone = true
+      if (life === 'done') return
+      if (o.status !== undefined) status = o.status
+      if (o.error) errorMsg ||= o.error
+      if (life === 'inflight') {
+        commit({ incomplete: o.incomplete, dispatch: o.dispatch })
+      } else if (emittedN !== null && gate !== 'sealed') {
+        const scrubbedErr = scrubErr(errorMsg)
+        appendLateOutcome({
+          rec: 'http_end',
+          ref: emittedN,
+          t: new Date().toISOString(),
+          ...(status > 0 && { status }),
+          reqBytes: tee.totalBytes,
+          resBytes,
+          ms: Math.round(performance.now() - startMs),
+          ...(scrubbedErr && { error: scrubbedErr }),
+          ...((o.lateIncomplete ?? o.incomplete) && { incomplete: true as const }),
+        })
       }
+      life = 'done'
+    }
+
+    const tryComplete = () => { if (reqDone && resDone) settle({}) }
+    const reply502 = (msg: string) => {
+      if (!res.headersSent && !res.destroyed) res.writeHead(502, { 'content-type': 'text/plain' }).end(`rollforward-browser: ${msg}\n`)
+      else if (!res.destroyed && !res.writableEnded) res.destroy()
     }
 
     const streamTimer = setTimeout(() => {
-      if (!committed && !(reqDone && resDone)) {
-        timedOutStream = true
-        finalizeOnce({ incomplete: true })
+      if (life === 'inflight' && !(reqDone && resDone)) {
+        commit({ incomplete: true })
+        life = emittedN !== null ? 'committedEarly' : 'done'
       }
     }, streamTimeoutMs)
     streamTimer.unref()
 
     activeInFlight.set(seq, {
       finalize: () => {
-        if (committed) return
+        if (life !== 'inflight') return
         incompleteAtSeal++
-        finalizeOnce({ incomplete: true, forceDispatch: 'unknown' })
+        settle({ incomplete: true, dispatch: 'unknown' })
       },
     })
 
@@ -759,30 +729,18 @@ export function startProxy(
       const headers = { ...r.headers }
       for (const h of hopByHop) delete headers[h]
       const failBadResponse = (msg: string) => {
-        reqDone = true; resDone = true
-        status = 502
-        errorMsg ||= msg
         r.on('error', () => {})
+        settle({ status: 502, error: msg, lateIncomplete: true })
         r.destroy()
         up.destroy()
-        if (!committed) finalizeOnce({})
-        else emitLate(true)
-        if (!res.headersSent && !res.destroyed) {
-          res.writeHead(502, { 'content-type': 'text/plain' }).end('rollforward-browser: invalid upstream response\n')
-        } else if (!res.destroyed && !res.writableEnded) {
-          res.destroy()
-        }
+        reply502('invalid upstream response')
       }
-      if (status < 100 || status > 999) {
-        failBadResponse(`invalid upstream status ${status}`)
-        return
-      }
+      if (status < 100 || status > 999) return failBadResponse(`invalid upstream status ${status}`)
       if (!res.headersSent && !res.destroyed) {
         try {
           res.writeHead(status, headers)
         } catch (e: any) {
-          failBadResponse(e?.message ?? 'invalid upstream response')
-          return
+          return failBadResponse(e?.message ?? 'invalid upstream response')
         }
         r.pipe(res)
       }
@@ -793,17 +751,9 @@ export function startProxy(
         tryComplete()
         if (!liveAtStart && arrival.isWrite && !isLiveNow() && liveGen?.() === genAtStart) onWrite?.()
       })
-      r.on('aborted', () => {
-        resDone = true; reqDone = true
-        errorMsg ||= 'upstream response aborted'
-        if (!committed) finalizeOnce({ incomplete: true })
-        else emitLate(true)
-      })
+      r.on('aborted', () => settle({ error: 'upstream response aborted', incomplete: true }))
       r.on('error', e => {
-        resDone = true; reqDone = true
-        errorMsg ||= e.message
-        if (!committed) finalizeOnce({ incomplete: true })
-        else emitLate(true)
+        settle({ error: e.message, incomplete: true })
         if (!res.destroyed) res.destroy()
       })
     })
@@ -812,39 +762,23 @@ export function startProxy(
     up.on('upgrade', (_r, upSock) => {
       upSock.on('error', () => upSock.destroy())
       upSock.destroy()
-      reqDone = true; resDone = true
-      status = 502
-      errorMsg ||= 'unexpected upstream 101 upgrade'
-      if (!committed) finalizeOnce({})
-      else emitLate(true)
-      if (!res.headersSent && !res.destroyed) {
-        res.writeHead(502, { 'content-type': 'text/plain' }).end('rollforward-browser: unexpected upstream upgrade\n')
-      } else if (!res.destroyed && !res.writableEnded) {
-        res.destroy()
-      }
+      settle({ status: 502, error: 'unexpected upstream 101 upgrade', lateIncomplete: true })
+      reply502('unexpected upstream upgrade')
     })
 
     const onCancel = () => {
       if (reqDone && resDone) return
-      reqDone = true; resDone = true
+      reqDone = true
+      resDone = true
+      settle({ incomplete: true })
       up.destroy()
-      if (!committed) finalizeOnce({ incomplete: true })
-      else emitLate(true)
     }
     req.on('error', onCancel)
     res.on('close', () => { if (!res.writableFinished) onCancel() })
 
     up.on('error', e => {
-      reqDone = true; resDone = true
-      errorMsg ||= e.message
-      if (status === 0) status = 502
-      if (!committed) finalizeOnce({})
-      else emitLate(true)
-      if (!res.headersSent && !res.destroyed) {
-        res.writeHead(502, { 'content-type': 'text/plain' }).end(`rollforward-browser: ${e.message}\n`)
-      } else if (!res.destroyed && !res.writableEnded) {
-        res.destroy()
-      }
+      settle({ ...(status === 0 && { status: 502 }), error: e.message, lateIncomplete: true })
+      reply502(e.message)
     })
 
     if (!reqDone) req.once('end', () => { reqDone = true; tryComplete() })
@@ -853,80 +787,59 @@ export function startProxy(
 
   const forwardUpgrade = (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
     socket.on('error', () => socket.destroy())
-    if (admissionStopped || sealed) {
+    if (gate !== 'open') {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n')
       return
     }
     activeUpgradeSockets.add(socket)
     socket.once('close', () => activeUpgradeSockets.delete(socket))
-    const startMs = performance.now()
-    const t = new Date().toISOString()
-    const url = urlOf(req)
-    const seq = ++seqCounter
-    const httpCursorAtArrival = cursorCounter
-    const cdpCursorAtArrival = opts?.getCdpCursor?.() ?? 0
-    const liveAtStart = isLiveNow()
-    const genAtStart = liveGen?.()
+    const ctx = captureArrival(req)
+    const { startMs, url, seq, liveAtStart, genAtStart, outboundSnap, arrival } = ctx
 
-    vault?.ingestRequestHeaders(req.headers)
-    const outboundSnap = url ? buildOutboundSnapshot(req, url) : undefined
-    const arrival = classifyArrival(req, url, outboundSnap?.headers)
-
-    let committed = false
-    let reserved = false
+    let life: 'inflight' | 'done' = 'inflight'
     let dispatchState: 'not_dispatched' | 'dispatched' | 'unknown' = 'not_dispatched'
+    const reservation = createSiteWriteReservation()
+    const safe = buildProjection(ctx, { kind: 'upgrade', effectiveHeaders: outboundSnap?.headers })
 
-    const safe = buildProjection({
-      req, effectiveHeaders: outboundSnap?.headers, url, seq, t, kind: 'upgrade',
-      arrival, liveAtStart, genAtStart, httpCursorAtArrival, cdpCursorAtArrival,
-    })
-
-    const commitUpgrade = (extra: { status: number; blocked?: string; error?: string; dispatch?: 'not_dispatched' | 'dispatched' | 'unknown'; incomplete?: true }) => {
-      if (committed) return
-      committed = true
+    const settle = (extra: { status: number; blocked?: string; error?: string; dispatch?: 'not_dispatched' | 'dispatched' | 'unknown'; incomplete?: true }) => {
+      if (life === 'done') return
+      life = 'done'
       activeInFlight.delete(seq)
-      const lateLive = isLateLive(liveAtStart, genAtStart)
-      const ownRes = reserved
-      reserved = false
+      const scrubbedErr = scrubErr(extra.error)
       appendV2Entry({
         ...safe,
         status: extra.status,
         ...(extra.blocked && { blocked: extra.blocked }),
-        ...(extra.error && { error: truncateUtf8HeadTail(extra.error, 256) }),
+        ...(scrubbedErr && { error: scrubbedErr }),
         dispatch: extra.dispatch ?? dispatchState,
-        ...(lateLive && { liveAtEnd: true as const }),
+        ...(isLateLive(liveAtStart, genAtStart) && { liveAtEnd: true as const }),
         ...(extra.incomplete && { incomplete: true as const }),
         ms: Math.round(performance.now() - startMs),
-      }, ownRes)
+      }, reservation)
     }
 
     const blocked = check(url)
     if (blocked) {
-      commitUpgrade({ status: 403, blocked, dispatch: 'not_dispatched' })
+      settle({ status: 403, blocked, dispatch: 'not_dispatched' })
       socket.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n')
       return
     }
-    if (arrival.isWrite && isSiteHost(url)) {
-      if (!tryReserveSiteWrite()) {
-        committed = true
-        refusedFullCount++
-        const fullJson = JSON.stringify({ error: 'audit log full' })
-        socket.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(fullJson)}\r\nconnection: close\r\n\r\n${fullJson}`)
-        return
-      }
-      reserved = true
+    if (!reservation.tryReserve(arrival.isWrite && isSiteHost(url))) {
+      life = 'done'
+      const fullJson = JSON.stringify({ error: 'audit log full' })
+      socket.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(fullJson)}\r\nconnection: close\r\n\r\n${fullJson}`)
+      return
     }
-
     if (socket.destroyed) {
-      commitUpgrade({ status: 0, dispatch: 'not_dispatched', incomplete: true })
+      settle({ status: 0, dispatch: 'not_dispatched', incomplete: true })
       return
     }
 
     activeInFlight.set(seq, {
       finalize: () => {
-        if (committed) return
+        if (life !== 'inflight') return
         incompleteAtSeal++
-        commitUpgrade({ status: 0, dispatch: dispatchState === 'dispatched' ? 'unknown' : 'not_dispatched', incomplete: true })
+        settle({ status: 0, dispatch: dispatchState === 'dispatched' ? 'unknown' : 'not_dispatched', incomplete: true })
       },
     })
 
@@ -938,16 +851,16 @@ export function startProxy(
     activeUpstreams.add(up)
     const destroyUp = () => up.destroy()
     up.on('error', e => {
-      commitUpgrade({ status: 502, error: scrubText(e.message).text, dispatch: 'dispatched' })
+      settle({ status: 502, error: e.message, dispatch: 'dispatched' })
       if (!socket.destroyed) socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
     })
     up.on('close', () => { activeUpstreams.delete(up); socket.off('close', destroyUp) })
     socket.once('close', destroyUp)
     up.on('upgrade', (r, upSocket, upHead) => {
       upSocket.on('error', () => { upSocket.destroy(); socket.destroy() })
-      if (socket.destroyed || sealed) {
+      if (socket.destroyed || gate === 'sealed') {
         upSocket.destroy()
-        commitUpgrade({ status: 101, dispatch: 'dispatched', incomplete: true })
+        settle({ status: 101, dispatch: 'dispatched', incomplete: true })
         return
       }
       activeUpstreams.add(upSocket)
@@ -955,7 +868,7 @@ export function startProxy(
       upSocket.on('close', () => { activeUpstreams.delete(upSocket); socket.off('close', destroyUpSock) })
       socket.once('close', destroyUpSock)
       vault?.ingestSetCookie(r.headers['set-cookie'])
-      commitUpgrade({ status: 101, dispatch: 'dispatched' })
+      settle({ status: 101, dispatch: 'dispatched' })
       socket.write(`HTTP/1.1 101 Switching Protocols\r\n${Object.entries(r.headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`)
       upSocket.write(head)
       socket.write(upHead)
@@ -963,36 +876,24 @@ export function startProxy(
     })
     up.on('response', r => {
       r.resume()
-      commitUpgrade({ status: r.statusCode ?? 0, dispatch: 'dispatched' })
+      settle({ status: r.statusCode ?? 0, dispatch: 'dispatched' })
       if (!socket.destroyed) socket.end(`HTTP/1.1 ${r.statusCode} ${r.statusMessage}\r\nconnection: close\r\n\r\n`)
     })
     up.end()
   }
 
   const handleContinue = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (admissionStopped || sealed) {
+    if (gate !== 'open') {
       res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: session sealed\n')
       return
     }
     const url = urlOf(req)
-    const blocked = check(url)
-    if (blocked) {
-      forward(req, res)
-      return
-    }
-    res.writeContinue()
+    if (!check(url)) res.writeContinue()
     forward(req, res)
   }
 
   const handleExpectation = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    const url = urlOf(req)
-    const seq = ++seqCounter
-    const arrival = classifyArrival(req, url)
-    const safe = buildProjection({
-      req, url, seq, t: new Date().toISOString(), kind: 'http', arrival,
-      liveAtStart: isLiveNow(), httpCursorAtArrival: cursorCounter, cdpCursorAtArrival: opts?.getCdpCursor?.() ?? 0,
-      fallbackReason: 'expectation-failed',
-    })
+    const safe = buildProjection(captureArrival(req, false), { kind: 'http', fallbackReason: 'expectation-failed' })
     appendV2Entry({ ...safe, status: 417, blocked: 'expectation failed', dispatch: 'not_dispatched' })
     res.writeHead(417, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: 417 Expectation Failed\n')
   }
@@ -1029,7 +930,7 @@ export function startProxy(
   outer.on('checkExpectation', handleExpectation)
   outer.on('connect', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
     socket.on('error', () => socket.destroy())
-    if (admissionStopped || sealed) {
+    if (gate !== 'open') {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n')
       return
     }
@@ -1037,7 +938,7 @@ export function startProxy(
     socket.on('close', () => activeTunnels.delete(socket))
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
     const start = (first: Buffer) => {
-      if (admissionStopped || sealed) return socket.destroy()
+      if (gate !== 'open') return socket.destroy()
       socket.pause()
       socket.unshift(first)
       const s = first[0] === 0x16 ? new tls.TLSSocket(socket, { isServer: true, secureContext, ALPNProtocols: ['http/1.1'] }) : plain(socket)
@@ -1056,26 +957,28 @@ export function startProxy(
     agents.forEach(pool => Object.values(pool).forEach(a => a.destroy()))
   })
 
-  const stopAdmission = () => {
-    if (admissionStopped) return
-    admissionStopped = true
-    outer.close()
+  const teardownConnections = () => {
     outer.closeAllConnections()
-    inner.close()
     inner.closeAllConnections()
-    for (const sock of activeTunnels) sock.destroy()
-    activeTunnels.clear()
-    for (const sock of activeUpgradeSockets) sock.destroy()
-    activeUpgradeSockets.clear()
-    for (const up of activeUpstreams) up.destroy()
-    activeUpstreams.clear()
+    for (const set of [activeTunnels, activeUpgradeSockets, activeUpstreams]) {
+      for (const item of set) item.destroy()
+      set.clear()
+    }
+  }
+
+  const stopAdmission = () => {
+    if (gate !== 'open') return
+    gate = 'stopped'
+    outer.close()
+    inner.close()
+    teardownConnections()
   }
 
   outer.controller = {
     stopAdmission,
     finalizeAtSeal: () => {
-      if (sealed) return { logCursor: cursorCounter, droppedGets, refusedFull: refusedFullCount }
-      admissionStopped = true
+      if (gate === 'sealed') return { logCursor: cursorCounter, droppedGets, refusedFull: refusedFullCount }
+      gate = 'stopped'
       outer.close()
       inner.close()
       for (const item of [...activeInFlight.values()]) item.finalize()
@@ -1090,15 +993,8 @@ export function startProxy(
         ...(droppedLateOutcomes > 0 && { droppedLateOutcomes }),
       }
       log.push(summary)
-      sealed = true
-      outer.closeAllConnections()
-      inner.closeAllConnections()
-      for (const sock of activeTunnels) sock.destroy()
-      activeTunnels.clear()
-      for (const sock of activeUpgradeSockets) sock.destroy()
-      activeUpgradeSockets.clear()
-      for (const up of activeUpstreams) up.destroy()
-      activeUpstreams.clear()
+      gate = 'sealed'
+      teardownConnections()
       return { logCursor: cursorCounter, droppedGets, refusedFull: refusedFullCount }
     },
     getLogPage: (after: number, limit = 500) =>
