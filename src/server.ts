@@ -63,16 +63,16 @@ const enter = (s: Session, phase: Phase, timer?: NodeJS.Timeout) => {
 // An update (scripts/update.ts) drains the service before it moves the checkout: no session opens, and once every session has been
 // collected with DELETE, its request log with it, or 30 minutes have passed, GET /drained answers 200, for the update to move it and
 // restart the service.
-let drainStartedAt = 0
+let drainStartedAt = -1
 let shuttingDown = false
 let ready: Promise<void> | undefined
 let blocklistInterval: NodeJS.Timeout | undefined
 
-const isDraining = (now = Date.now()) => drainStartedAt > 0 && now - drainStartedAt < drainDurationMs
-const isDrained = (now = Date.now()) => isDraining(now) && (!sessions.size || now - drainStartedAt >= drainSoftMs)
+const isDraining = (now = performance.now()) => drainStartedAt >= 0 && now - drainStartedAt < drainDurationMs
+const isDrained = (now = performance.now()) => isDraining(now) && (!sessions.size || now - drainStartedAt >= drainSoftMs)
 
 process.on('SIGUSR2', () => {
-  const now = Date.now()
+  const now = performance.now()
   if (!isDraining(now)) drainStartedAt = now
 })
 
@@ -286,7 +286,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     if (!blocklist) throw fail(503, 'blocklists not loaded yet')
     return json(res, 200, Object.fromEntries(searchParams.getAll('host').map(host => [host, isBlocked(domainToASCII(host))])))
   }
-  const now = Date.now()
+  const now = performance.now()
   if (pathname === '/drained' && req.method === 'GET') {
     return json(res, isDrained(now) ? 200 : 503, { open: sessions.size })
   }

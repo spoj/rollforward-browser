@@ -507,18 +507,25 @@ export function startProxy(
 
   const captureArrival = (req: http.IncomingMessage, prepareOutbound = true) => {
     const url = urlOf(req)
+    const startMs = performance.now()
+    const t = new Date().toISOString()
+    const seq = ++seqCounter
+    const httpCursorAtArrival = cursorCounter
+    const cdpCursorAtArrival = opts?.getCdpCursor?.() ?? 0
+    const liveAtStart = isLiveNow()
+    const genAtStart = prepareOutbound ? liveGen?.() : undefined
     if (prepareOutbound) vault?.ingestRequestHeaders(req.headers)
     const outboundSnap = prepareOutbound && url ? buildOutboundSnapshot(req, url) : undefined
     return {
       req,
-      startMs: performance.now(),
-      t: new Date().toISOString(),
+      startMs,
+      t,
       url,
-      seq: ++seqCounter,
-      httpCursorAtArrival: cursorCounter,
-      cdpCursorAtArrival: opts?.getCdpCursor?.() ?? 0,
-      liveAtStart: isLiveNow(),
-      genAtStart: prepareOutbound ? liveGen?.() : undefined,
+      seq,
+      httpCursorAtArrival,
+      cdpCursorAtArrival,
+      liveAtStart,
+      genAtStart,
       outboundSnap,
       arrival: classifyArrival(req, url, outboundSnap?.headers),
     }

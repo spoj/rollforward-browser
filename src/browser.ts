@@ -363,6 +363,7 @@ export class BrowserSession {
         proxyOpts,
       )
       await step(this.proxy.ready)
+      if (this.stopCtl.signal.aborted) throw new Error('session stopped')
       this.containerStarted = true
       const runPromise = podman(
         ['run', '-d', '--rm', '--name', this.container, '--label', this.label, ...containerFlags, '-v', `${this.dir}:/run/rollforward-browser`, 'rollforward-browser', spki],
@@ -612,7 +613,11 @@ export class BrowserSession {
         stderrLimit: 4096,
         signal: ac.signal,
         timeoutMs,
-        timeoutErr: () => Object.assign(new Error('file read timed out'), { status: 504 }),
+        timeoutErr: () => {
+          const err = Object.assign(new Error('file read timed out'), { status: 504 })
+          ac.abort(err)
+          return err
+        },
         onSpawn: p => {
           p.stdout!.on('data', (chunk: Buffer) => {
             if (ac.signal.aborted) return
@@ -622,12 +627,12 @@ export class BrowserSession {
               return
             }
             if (!started) {
-              started = true
-              if (res.destroyed) {
+              if (res.headersSent || res.destroyed) {
                 clientAborted = true
                 ac.abort()
                 return
               }
+              started = true
               res.writeHead(200, { 'content-type': 'application/octet-stream' })
             }
             if (!res.write(chunk)) {
@@ -651,6 +656,7 @@ export class BrowserSession {
       }
       throw err
     } finally {
+      ac.abort()
       res.off('close', onResClose)
     }
   }
@@ -723,11 +729,15 @@ export class BrowserSession {
       const rem = deadline - Date.now()
       if (rem <= 0) throw Object.assign(new Error('file write timed out'), { status: 504 })
       const commitScript = 'if [ -L "$1" ] || [ -d "$1" ]; then rm -f -- "$2"; echo "cannot write to symlink or directory" >&2; exit 40; fi; mv -f -- "$2" "$1" || { rc=$?; rm -f -- "$2"; exit "$rc"; }'
-      try {
-        await podman(['exec', this.container, 'sh', '-c', commitScript, 'sh', filePath, tmpPath], undefined, rem)
-      } catch (err) {
-        const msg = (err as Error)?.message ?? 'file commit failed'
-        const status = msg.includes('cannot write to symlink or directory') ? 400 : msg.includes('timed out') ? 504 : 500
+      const commitOut = await runPodman(['exec', this.container, 'sh', '-c', commitScript, 'sh', filePath, tmpPath], {
+        stderrLimit: 4096,
+        signal: ac.signal,
+        timeoutMs: rem,
+        timeoutErr: () => Object.assign(new Error('file write timed out'), { status: 504 }),
+      })
+      if (commitOut.code !== 0 || commitOut.signal !== null) {
+        const msg = podmanFailureMessage(commitOut)
+        const status = commitOut.code === 40 || msg.includes('cannot write to symlink or directory') ? 400 : 500
         throw Object.assign(new Error(msg), { status })
       }
       promoted = true

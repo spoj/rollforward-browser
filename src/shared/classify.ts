@@ -974,11 +974,16 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
   }
 
   const primaryForm = [...new Set(allFormNames)][0]
+  const sortedMutatingForms = [...mutatingForms].sort()
+  const mutatingFormsTruncated = sortedMutatingForms.length > 64
+  const emittedMutatingForms = mutatingFormsTruncated ? sortedMutatingForms.slice(0, 64) : sortedMutatingForms
+  if (mutatingFormsTruncated) unattributedMutation = true
   const mutatingScalar = scalarActionValues.find(s => E1_MUTATING_SCALAR_ACTIONS.has(s.toUpperCase()))
   const actIdent = validateStructuralIdent(mutatingScalar ?? scalarActionValues[0], E1_ACTION_RE)
   const details: Record<string, unknown> = {
     ...(primaryForm && { formName: primaryForm }),
-    ...(mutatingForms.size > 0 && { mutatingForms: [...mutatingForms].sort() }),
+    ...(emittedMutatingForms.length > 0 && { mutatingForms: emittedMutatingForms }),
+    ...(mutatingFormsTruncated && { mutatingFormsTruncated: true }),
     ...(unattributedMutation && { unattributedMutation: true }),
     ...(verIdent && { version: verIdent }),
     ...(actIdent && { action: actIdent }),
@@ -996,7 +1001,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
     op: actIdent ? `${endpoint}:${actIdent}` : `${endpoint}:${input.effectiveMethod}`,
     resource: primaryForm ?? input.sanitizedPath,
     ...(Object.keys(details).length > 0 && { details }),
-    coverage: input.defaultCov,
+    coverage: mutatingFormsTruncated && input.defaultCov === 'complete' ? 'partial' : input.defaultCov,
   }
 }
 
@@ -1474,7 +1479,15 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
       }
-    } else if (decodedLowerPath.includes('/jderest/') || (surface === 'browser' && !input.isLive && obj && isE1BodyShape(obj))) {
+    } else if (
+      decodedLowerPath.includes('/jderest/') ||
+      (surface === 'browser' &&
+        !input.isLive &&
+        obj &&
+        !decodedLowerPath.includes('/graphql') &&
+        typeof obj.query !== 'string' &&
+        isE1BodyShape(obj))
+    ) {
       const isJderestPath = decodedLowerPath.includes('/jderest/')
       const m = isJderestPath ? /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(decodedPathInfo.decodedPath) : null
       const rawEndpoint = m ? m[1].toLowerCase() : 'ais'
