@@ -239,7 +239,7 @@ test('per-client sealed cap (503) isolates clients without cross-tenant eviction
       BROWSER_KEYS: `c1:${key1} c2:${key2}`,
       BROWSER_BLOCKLISTS: '',
       BROWSER_MAX_SEALED_PER_CLIENT: '2',
-      BROWSER_POST_TTL_GC_MS: '600',
+      BROWSER_POST_TTL_GC_MS: '1500',
       NODE_EXTRA_CA_CERTS: `${tmp}/ca.pem`,
     },
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -261,8 +261,10 @@ test('per-client sealed cap (503) isolates clients without cross-tenant eviction
   const s2 = await capApi('POST', '/sessions', { site: { hosts: [] } }, key1)
   assert.equal(s1.status, 201)
   assert.equal(s2.status, 201)
-  await capApi('POST', `/sessions/${s1.body.id}/seal`, {}, key1)
-  await capApi('POST', `/sessions/${s2.body.id}/seal`, {}, key1)
+  await Promise.all([
+    capApi('POST', `/sessions/${s1.body.id}/seal`, {}, key1),
+    capApi('POST', `/sessions/${s2.body.id}/seal`, {}, key1),
+  ])
 
   // Client 1's 3rd open gets 503 AND does NOT evict s1 or s2
   const s3 = await capApi('POST', '/sessions', { site: { hosts: [] } }, key1)
@@ -273,8 +275,8 @@ test('per-client sealed cap (503) isolates clients without cross-tenant eviction
   const c2s = await capApi('POST', '/sessions', { site: { hosts: [] }, audit: true, ttl_s: 0.3 }, key2)
   assert.equal(c2s.status, 201)
 
-  // Wait for post-TTL GC (0.3s TTL + seal + 0.6s GC) -> ALL expired/sealed sessions are GC'd
-  await new Promise(r => setTimeout(r, 2500))
+  // Wait for post-TTL GC (0.3s TTL + seal + 1.5s GC) -> ALL expired/sealed sessions are GC'd
+  await new Promise(r => setTimeout(r, 3200))
   assert.equal((await capApi('GET', `/sessions/${c2s.body.id}/log?after=0`, undefined, key2)).status, 404, 'post-TTL GC reclaims all sessions')
   assert.equal((await capApi('GET', `/sessions/${s1.body.id}/log?after=0`, undefined, key1)).status, 404, 'post-seal GC reclaims sealed sessions')
 })
