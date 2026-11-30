@@ -277,3 +277,35 @@ test('scrubDeep with skipTopLevelKeys preserves fixed record keys while scrubbin
   assert.equal('method' in scrubbed.bodyShape, false)
   assert.equal(scrubbed.bodyShape.ok, 'number')
 })
+
+test('SecretVault touching an older LRU token in a full vault triggers 0 recompilations and preserves exact LRU eviction order', () => {
+  const vault = new SecretVault()
+  const mk = (i: number) => `LruHit${String(i).padStart(4, '0')}_` + Buffer.from(`lru-recency-entropy-${i}-!@#$%^&*()_+-=`).toString('base64')
+
+  for (let i = 0; i < 512; i++) assert.equal(vault.addToken(mk(i)), true)
+  assert.equal(vault.scrub(`t0=${mk(0)}`).text, 't0=[REDACTED:vault]')
+
+  let compiles = 0
+  const origCompileSecrets = (vault as any).compileSecrets.bind(vault)
+  ;(vault as any).compileSecrets = (secrets: Iterable<string>) => {
+    compiles++
+    return origCompileSecrets(secrets)
+  }
+
+  const touched = [0, 3, 17, 128, 255, 400]
+  for (let round = 0; round < 3; round++) {
+    for (const idx of touched) {
+      assert.equal(vault.addToken(mk(idx)), true)
+      assert.equal(vault.scrub(`hit=${mk(idx)}`).text, 'hit=[REDACTED:vault]')
+    }
+  }
+  assert.equal(compiles, 0, 'touching existing LRU tokens must trigger 0 regex recompilations')
+
+  for (let i = 512; i < 517; i++) assert.equal(vault.addToken(mk(i)), true)
+  assert.equal(vault.scrub(`t0=${mk(0)}`).text, 't0=[REDACTED:vault]')
+  assert.equal(vault.scrub(`t3=${mk(3)}`).text, 't3=[REDACTED:vault]')
+  for (const evicted of [1, 2, 4, 5, 6]) {
+    assert.equal(vault.scrub(`ev=${mk(evicted)}`).text, `ev=${mk(evicted)}`)
+  }
+  assert.equal(vault.scrub(`t7=${mk(7)}`).text, 't7=[REDACTED:vault]')
+})

@@ -49,11 +49,51 @@ type CompiledPool = {
 }
 
 type LruBucket = {
-  tokens: Map<string, number>
+  tokens: Set<string>
   bytes: number
   dirty: boolean
   matchers: RegExp[]
   literalFallbacks: string[]
+}
+
+const COOKIE_ATTRS = new Set(['path', 'domain', 'expires', 'max-age', 'samesite'])
+
+function forEachCookieValue(cookie: string, add: (val: string) => void, skipAttrs = false): void {
+  for (const part of cookie.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq < 0) continue
+    if (skipAttrs && COOKIE_ATTRS.has(part.slice(0, eq).trim().toLowerCase())) continue
+    const raw = part.slice(eq + 1).trim()
+    if (!raw) continue
+    add(raw)
+    const dec = safeDecodeURIComponent(raw)
+    if (dec !== raw) add(dec)
+  }
+}
+
+function forEachAuthValue(auth: string, add: (val: string) => void): void {
+  const trimmed = auth.trim()
+  if (!trimmed) return
+  add(trimmed)
+  const stripped = trimmed.replace(/^(?:Bearer|Basic|Token)\s+/i, '').trim()
+  if (stripped && stripped !== trimmed) add(stripped)
+}
+
+class BoundedTrustedPool {
+  readonly values = new Set<string>()
+  private bytes = 0
+  private readonly budget: number
+  constructor(budget: number) { this.budget = budget }
+  add(value: string): 'added' | 'present' | 'rejected' {
+    if (typeof value !== 'string' || value.length < MIN_TRUSTED_LEN) return 'rejected'
+    if (this.values.has(value)) return 'present'
+    const bytes = Buffer.byteLength(value)
+    if (this.bytes + bytes > this.budget) return 'rejected'
+    this.values.add(value)
+    this.bytes += bytes
+    return 'added'
+  }
+  clear() { this.values.clear(); this.bytes = 0 }
 }
 
 const AUTH_HOST_RE = /^(?:login|signin|sso|auth|idp|sts|adfs|oauth|accounts)\.|(?:^|\.)(?:okta|oktapreview|auth0|onelogin|pingidentity|duosecurity|login\.microsoftonline|login\.live)\.com$/i
@@ -118,14 +158,12 @@ export class DriveInputBuffer {
 }
 
 export class SecretVault {
-  private trustedHeaders = new Set<string>()
-  private trustedHeaderBytes = 0
-  private trustedDrive = new Set<string>()
-  private trustedDriveBytes = 0
+  private trustedHeaders = new BoundedTrustedPool(TRUSTED_HEADER_BUDGET)
+  private trustedDrive = new BoundedTrustedPool(TRUSTED_DRIVE_BUDGET)
   private trustedDirty = false
   private trustedMatchers: RegExp[] = []
   private trustedLiteralFallbacks: string[] = []
-  private lruIndex = new Map<string, LruBucket>()
+  private lru = new Map<string, { bytes: number; bucket: LruBucket }>()
   private lruBuckets: LruBucket[] = []
   private lruBytes = 0
   private flatDirty = false
@@ -133,17 +171,17 @@ export class SecretVault {
   private literalFallbacks: string[] = []
 
   get empty(): boolean {
-    return this.trustedHeaders.size === 0 && this.trustedDrive.size === 0 && this.lruIndex.size === 0
+    return this.trustedHeaders.values.size === 0 && this.trustedDrive.values.size === 0 && this.lru.size === 0
   }
 
-  private removeFromLru(value: string): number {
-    const bucket = this.lruIndex.get(value)
-    if (!bucket) return 0
-    const bytes = bucket.tokens.get(value)!
+  private removeFromLru(value: string): void {
+    const entry = this.lru.get(value)
+    if (!entry) return
+    const { bytes, bucket } = entry
+    this.lru.delete(value)
+    this.lruBytes -= bytes
     bucket.tokens.delete(value)
     bucket.bytes -= bytes
-    this.lruIndex.delete(value)
-    this.lruBytes -= bytes
     if (bucket.tokens.size === 0) {
       const idx = this.lruBuckets.indexOf(bucket)
       if (idx >= 0) this.lruBuckets.splice(idx, 1)
@@ -151,77 +189,63 @@ export class SecretVault {
       bucket.dirty = true
     }
     this.flatDirty = true
-    return bytes
   }
 
-  private appendToLruTail(value: string, bytes: number): void {
-    let tail = this.lruBuckets[this.lruBuckets.length - 1]
-    if (!tail || tail.tokens.size >= LRU_BUCKET_MAX || (tail.tokens.size > 0 && tail.bytes + bytes > LRU_BUCKET_MAX_BYTES)) {
-      tail = { tokens: new Map(), bytes: 0, dirty: true, matchers: [], literalFallbacks: [] }
-      this.lruBuckets.push(tail)
+  private insertIntoLru(value: string, bytes: number): void {
+    const fits = (b: LruBucket) =>
+      b.tokens.size < LRU_BUCKET_MAX && (b.tokens.size === 0 || b.bytes + bytes <= LRU_BUCKET_MAX_BYTES)
+    let bucket = this.lruBuckets[this.lruBuckets.length - 1]
+    if (!bucket || !fits(bucket)) {
+      bucket = this.lruBuckets.find(fits) ?? (() => {
+        const b: LruBucket = { tokens: new Set(), bytes: 0, dirty: true, matchers: [], literalFallbacks: [] }
+        this.lruBuckets.push(b)
+        return b
+      })()
     }
-    tail.tokens.set(value, bytes)
-    tail.bytes += bytes
-    tail.dirty = true
-    this.lruIndex.set(value, tail)
+    bucket.tokens.add(value)
+    bucket.bytes += bytes
+    bucket.dirty = true
+    this.lru.set(value, { bytes, bucket })
     this.lruBytes += bytes
     this.flatDirty = true
   }
 
-  addTrustedHeader(value: string): boolean {
-    if (typeof value !== 'string' || value.length < MIN_TRUSTED_LEN) return false
-    if (this.trustedHeaders.has(value)) return true
-    const bytes = Buffer.byteLength(value)
-    if (this.trustedHeaderBytes + bytes > TRUSTED_HEADER_BUDGET) return false
-    this.trustedHeaders.add(value)
-    this.trustedHeaderBytes += bytes
-    if (this.lruIndex.has(value)) this.removeFromLru(value)
-    this.trustedDirty = true
-    this.flatDirty = true
+  private addToTrusted(pool: BoundedTrustedPool, value: string): boolean {
+    const status = pool.add(value)
+    if (status === 'rejected') return false
+    if (status === 'added') {
+      if (this.lru.has(value)) this.removeFromLru(value)
+      this.trustedDirty = true
+      this.flatDirty = true
+    }
     return true
   }
 
+  addTrustedHeader(value: string): boolean {
+    return this.addToTrusted(this.trustedHeaders, value)
+  }
+
   addTrustedDrive(value: string): boolean {
-    if (typeof value !== 'string' || value.length < MIN_TRUSTED_LEN) return false
-    if (this.trustedDrive.has(value)) return true
-    const bytes = Buffer.byteLength(value)
-    if (this.trustedDriveBytes + bytes > TRUSTED_DRIVE_BUDGET) return false
-    this.trustedDrive.add(value)
-    this.trustedDriveBytes += bytes
-    if (this.lruIndex.has(value)) this.removeFromLru(value)
-    this.trustedDirty = true
-    this.flatDirty = true
-    return true
+    return this.addToTrusted(this.trustedDrive, value)
   }
 
   addToken(value: string): boolean {
     if (!isTokenShaped(value)) return false
-    if (this.trustedHeaders.has(value) || this.trustedDrive.has(value)) return true
+    if (this.trustedHeaders.values.has(value) || this.trustedDrive.values.has(value)) return true
     const bytes = Buffer.byteLength(value)
     if (bytes > MAX_LRU_TOKEN_BYTES || bytes > LRU_MAX_BYTES) return false
-    const existing = this.lruIndex.get(value)
+    const existing = this.lru.get(value)
     if (existing) {
-      const tail = this.lruBuckets[this.lruBuckets.length - 1]
-      if (existing === tail) {
-        existing.tokens.delete(value)
-        existing.tokens.set(value, bytes)
-        return true
-      }
-      this.removeFromLru(value)
-      this.appendToLruTail(value, bytes)
+      this.lru.delete(value)
+      this.lru.set(value, existing)
       return true
     }
-    while (this.lruIndex.size >= LRU_MAX_ENTRIES || this.lruBytes + bytes > LRU_MAX_BYTES) {
-      const head = this.lruBuckets[0]
-      if (!head) break
-      const oldest = head.tokens.keys().next().value
-      if (oldest === undefined) {
-        this.lruBuckets.shift()
-        continue
-      }
+    while (this.lru.size >= LRU_MAX_ENTRIES || this.lruBytes + bytes > LRU_MAX_BYTES) {
+      const oldest = this.lru.keys().next().value
+      if (oldest === undefined) break
       this.removeFromLru(oldest)
     }
-    this.appendToLruTail(value, bytes)
+    this.insertIntoLru(value, bytes)
     return true
   }
 
@@ -271,26 +295,22 @@ export class SecretVault {
     }
   }
 
-  ingestRequestHeaders(headers: http.IncomingHttpHeaders): void {
-    const cookie = headers.cookie
-    if (typeof cookie === 'string') {
-      for (const part of cookie.split(';')) {
-        const eq = part.indexOf('=')
-        if (eq < 0) continue
-        const raw = part.slice(eq + 1).trim()
-        if (raw) {
-          this.addToken(raw)
-          const dec = safeDecodeURIComponent(raw)
-          if (dec !== raw) this.addToken(dec)
-        }
+  ingestTrustedHeaders(headers?: Record<string, string>, viaToken?: string): void {
+    if (headers) {
+      for (const [name, val] of Object.entries(headers)) {
+        if (typeof val !== 'string') continue
+        this.addTrustedHeader(val)
+        const lower = name.toLowerCase()
+        if (lower === 'authorization') forEachAuthValue(val, v => this.addTrustedHeader(v))
+        else if (lower === 'cookie') forEachCookieValue(val, v => this.addTrustedHeader(v), true)
       }
     }
-    const auth = headers.authorization
-    if (typeof auth === 'string') {
-      const stripped = auth.replace(/^(?:Bearer|Basic|Token)\s+/i, '').trim()
-      if (stripped) this.addToken(stripped)
-      this.addToken(auth.trim())
-    }
+    if (viaToken) this.addTrustedHeader(viaToken)
+  }
+
+  ingestRequestHeaders(headers: http.IncomingHttpHeaders): void {
+    if (typeof headers.cookie === 'string') forEachCookieValue(headers.cookie, v => this.addToken(v))
+    if (typeof headers.authorization === 'string') forEachAuthValue(headers.authorization, v => this.addToken(v))
     for (const h of ['x-csrf-token', 'x-xsrf-token', 'x-requestdigest'] as const) {
       const v = headers[h]
       if (typeof v === 'string' && v.trim()) this.addToken(v.trim())
@@ -390,7 +410,7 @@ export class SecretVault {
     this.flatDirty = false
     if (this.trustedDirty) {
       this.trustedDirty = false
-      const pool = this.compileSecrets([...this.trustedHeaders, ...this.trustedDrive])
+      const pool = this.compileSecrets([...this.trustedHeaders.values, ...this.trustedDrive.values])
       this.trustedMatchers = pool.matchers
       this.trustedLiteralFallbacks = pool.literalFallbacks
     }
@@ -399,7 +419,7 @@ export class SecretVault {
     for (const bucket of this.lruBuckets) {
       if (bucket.dirty) {
         bucket.dirty = false
-        const pool = this.compileSecrets(bucket.tokens.keys())
+        const pool = this.compileSecrets(bucket.tokens)
         bucket.matchers = pool.matchers
         bucket.literalFallbacks = pool.literalFallbacks
       }
@@ -470,13 +490,11 @@ export class SecretVault {
 
   clear(): void {
     this.trustedHeaders.clear()
-    this.trustedHeaderBytes = 0
     this.trustedDrive.clear()
-    this.trustedDriveBytes = 0
     this.trustedDirty = false
     this.trustedMatchers = []
     this.trustedLiteralFallbacks = []
-    this.lruIndex.clear()
+    this.lru.clear()
     this.lruBuckets = []
     this.lruBytes = 0
     this.flatDirty = false

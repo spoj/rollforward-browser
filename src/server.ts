@@ -46,41 +46,34 @@ const label = `rollforward-browser=${port}`
 const viewPage = fs.readFileSync(new URL('view.html', import.meta.url))
 const byteBudget = new ByteBudget()
 
+type Phase = 'starting' | 'active' | 'sealed' | 'reaping'
 type Session = BrowserSession & {
   client: string
-  starting?: boolean
+  phase: Phase
   expires?: number
   timer?: NodeJS.Timeout
-  gcTimer?: NodeJS.Timeout
-  closing?: Promise<SealSnapshot>
-  reaping?: boolean
 }
 const sessions = new Map<string, Session>()
+const enter = (s: Session, phase: Phase, timer?: NodeJS.Timeout) => {
+  clearTimeout(s.timer)
+  s.phase = phase
+  s.timer = timer
+}
 
 // An update (scripts/update.ts) drains the service before it moves the checkout: no session opens, and once every session has been
 // collected with DELETE, its request log with it, or 30 minutes have passed, GET /drained answers 200, for the update to move it and
 // restart the service.
-let drainUntil = 0
-let drainSoftDeadline = 0
-let drainTimer: NodeJS.Timeout | undefined
+let drainStartedAt = 0
 let shuttingDown = false
-let listeningSucceeded = false
-let startupCleanupDone = false
-let startupCleanupPromise: Promise<void> | undefined
+let ready: Promise<void> | undefined
 let blocklistInterval: NodeJS.Timeout | undefined
+
+const isDraining = (now = Date.now()) => drainStartedAt > 0 && now - drainStartedAt < drainDurationMs
+const isDrained = (now = Date.now()) => isDraining(now) && (!sessions.size || now - drainStartedAt >= drainSoftMs)
 
 process.on('SIGUSR2', () => {
   const now = Date.now()
-  if (drainUntil > now) return
-  drainSoftDeadline = now + drainSoftMs
-  drainUntil = now + drainDurationMs
-  clearTimeout(drainTimer)
-  drainTimer = setTimeout(() => {
-    drainUntil = 0
-    drainSoftDeadline = 0
-    drainTimer = undefined
-  }, drainDurationMs)
-  drainTimer.unref()
+  if (!isDraining(now)) drainStartedAt = now
 })
 
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
@@ -133,31 +126,36 @@ const names = (list: unknown) => Array.isArray(list) && list.every(h => typeof h
 const exactNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
 
 const deleteSession = (s: Session) => {
-  clearTimeout(s.timer)
-  s.timer = undefined
-  clearTimeout(s.gcTimer)
-  s.gcTimer = undefined
+  enter(s, 'reaping')
   s.reclaim()
   sessions.delete(s.id)
 }
 
-const sealSession = (s: Session, scheduleGc = false): Promise<SealSnapshot> => {
-  clearTimeout(s.timer)
-  s.timer = undefined
-  if (!s.closing) {
-    s.closing = s.seal()
-  }
-  if (scheduleGc && !s.reaping && !s.gcTimer) {
-    void s.closing.catch(() => {}).finally(() => {
-      if (!sessions.has(s.id) || s.reaping || s.gcTimer) return
-      s.gcTimer = setTimeout(() => {
-        if (!sessions.has(s.id) || !s.closing) return
-        deleteSession(s)
+const sealSession = (s: Session): Promise<SealSnapshot> => {
+  const entering = s.phase !== 'sealed'
+  if (entering) enter(s, 'sealed')
+  const p = s.seal()
+  if (entering) {
+    void p.catch(() => {}).finally(() => {
+      if (!sessions.has(s.id) || s.phase !== 'sealed' || s.timer) return
+      const gc = setTimeout(() => {
+        if (sessions.has(s.id) && s.phase === 'sealed') deleteSession(s)
       }, postTtlGcMs)
-      s.gcTimer.unref()
+      gc.unref()
+      enter(s, 'sealed', gc)
     })
   }
-  return s.closing
+  return p
+}
+
+const reapSession = async <T = void>(s: Session, read?: (snap: SealSnapshot) => T): Promise<T> => {
+  enter(s, 'reaping')
+  try {
+    const snap = await s.seal()
+    return read ? read(snap) : (undefined as T)
+  } finally {
+    deleteSession(s)
+  }
 }
 
 function validateAuditV2(raw: unknown): AuditV2Config {
@@ -185,7 +183,7 @@ function validateAuditV2(raw: unknown): AuditV2Config {
 function checkSealedCap(clientName: string) {
   let count = 0
   for (const s of sessions.values()) {
-    if (s.client === clientName && s.closing && !s.reaping) count++
+    if (s.client === clientName && s.phase === 'sealed') count++
   }
   if (count >= maxSealedPerClient) {
     throw fail(503, 'too many sealed undrained sessions')
@@ -227,11 +225,9 @@ async function open(spec: any, client: typeof clients[number]) {
   if (siteCfg.open && !blocklist) throw fail(503, 'blocklists not loaded yet')
   checkSealedCap(client.name)
 
-  if (!startupCleanupDone && startupCleanupPromise) {
-    await startupCleanupPromise
-  }
+  if (ready) await ready
   if (shuttingDown) throw fail(503, 'shutting down')
-  if (drainUntil > Date.now()) throw fail(503, 'updating: try again in a few minutes')
+  if (isDraining()) throw fail(503, 'updating: try again in a few minutes')
 
   const id = crypto.randomBytes(8).toString('hex')
   const s: Session = Object.assign(
@@ -239,42 +235,30 @@ async function open(spec: any, client: typeof clients[number]) {
       auditV2,
       byteBudget,
     }),
-    { client: client.name, starting: true },
+    { client: client.name, phase: 'starting' as Phase },
   )
   sessions.set(id, s)
   try {
     await s.start(spec.state, `ws://${cdpHostForUrl(host)}:${port}/sessions/${id}/cdp`, { authorization: `Bearer ${client.key}` })
   } catch (e) {
     sessions.delete(id)
-    try {
-      await sealSession(s)
-    } finally {
-      deleteSession(s)
-    }
+    await reapSession(s)
     throw e
   }
-  if (s.reaping || s.closing || !sessions.has(id) || shuttingDown) {
-    try {
-      await sealSession(s)
-    } finally {
-      deleteSession(s)
-    }
+  if (s.phase !== 'starting' || !sessions.has(id) || shuttingDown) {
+    await reapSession(s)
     throw fail(410, 'session closed')
   }
-  s.starting = false
   const ttl = (spec.ttl_s ?? 3600) * 1000
   s.expires = Date.now() + ttl
-  s.timer = setTimeout(() => {
+  enter(s, 'active', setTimeout(() => {
     s.timer = undefined
     if (s.audit) {
-      sealSession(s, true).catch(e => console.error(`sealing ${id}:`, e))
+      sealSession(s).catch(e => console.error(`sealing ${id}:`, e))
       return
     }
-    s.reaping = true
-    sealSession(s)
-      .catch(e => console.error(`sealing ${id}:`, e))
-      .finally(() => deleteSession(s))
-  }, ttl)
+    reapSession(s).catch(e => console.error(`sealing ${id}:`, e))
+  }, ttl))
   return {
     id,
     cdp: `/sessions/${id}/cdp`,
@@ -303,53 +287,34 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     return json(res, 200, Object.fromEntries(searchParams.getAll('host').map(host => [host, isBlocked(domainToASCII(host))])))
   }
   const now = Date.now()
-  if (drainUntil && drainUntil <= now) {
-    drainUntil = 0
-    drainSoftDeadline = 0
-    clearTimeout(drainTimer)
-    drainTimer = undefined
-  }
-  const draining = drainUntil > now
   if (pathname === '/drained' && req.method === 'GET') {
-    return json(res, draining && (!sessions.size || now >= drainSoftDeadline) ? 200 : 503, { open: sessions.size })
+    return json(res, isDrained(now) ? 200 : 503, { open: sessions.size })
   }
-  if (pathname === '/sessions' && req.method === 'POST' && draining) throw fail(503, 'updating: try again in a few minutes')
-  if (pathname === '/sessions' && req.method === 'POST') return json(res, 201, await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client))
+  if (pathname === '/sessions' && req.method === 'POST') {
+    if (isDraining(now)) throw fail(503, 'updating: try again in a few minutes')
+    return json(res, 201, await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client))
+  }
   if (pathname === '/sessions' && req.method === 'GET') {
-    if (!startupCleanupDone) throw fail(503, 'startup cleanup in progress')
-    return json(res, 200, [...sessions.values()].filter(s => s.client === client.name && !s.starting).map(s => ({ id: s.id, expires: s.expires, closed: !!s.closing })))
+    if (ready) throw fail(503, 'startup cleanup in progress')
+    return json(res, 200, [...sessions.values()].filter(s => s.client === client.name && s.phase !== 'starting').map(s => ({ id: s.id, expires: s.expires, closed: s.phase !== 'active' })))
   }
   const [, id, rest] = pathname.match(/^\/sessions\/([^/]+)(.*)$/) ?? []
   const s = sessions.get(id)
-  if (!s || s.client !== client.name || s.starting) throw fail(404, 'no such session')
-  if (s.reaping) throw fail(410, 'session closed')
+  if (!s || s.client !== client.name || s.phase === 'starting') throw fail(404, 'no such session')
+  if (s.phase === 'reaping') throw fail(410, 'session closed')
 
   // Routes available on sealed / TTL-expired sessions for draining
   if (rest === '' && req.method === 'DELETE') {
-    s.reaping = true
-    clearTimeout(s.gcTimer)
-    s.gcTimer = undefined
     if (searchParams.get('sealed') === '1') {
-      try {
-        await sealSession(s)
-      } finally {
-        deleteSession(s)
-      }
+      await reapSession(s)
       return json(res, 200, { deleted: true })
     }
-    let result: { state: unknown; log: V2Entry[] }
-    try {
-      const snap = await sealSession(s)
-      result = { state: snap.state, log: s.log.filter((e): e is V2Entry => !e.rec) }
-    } finally {
-      deleteSession(s)
-    }
+    const result = await reapSession(s, snap => ({ state: snap.state, log: s.log.filter((e): e is V2Entry => !e.rec) }))
     return json(res, 200, result)
   }
 
   if (rest === '/seal' && req.method === 'POST') {
-    const snap = await sealSession(s, true)
-    return json(res, 200, snap)
+    return json(res, 200, await sealSession(s))
   }
 
   if (rest === '/log' && req.method === 'GET') {
@@ -376,7 +341,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   }
 
   // ---- Active-session-only routes ----
-  if (s.closing) throw fail(410, 'session closed')
+  if (s.phase !== 'active') throw fail(410, 'session closed')
 
   if (rest === '/view' && req.method === 'GET') return res.writeHead(200, { 'content-type': 'text/html' }).end(viewPage)
   if (rest === '/view/activity' && req.method === 'GET') {
@@ -490,7 +455,7 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
   const [, id, rest] = url?.pathname.match(/^\/sessions\/([^/]+)(\/cdp|\/view\/watch|\/view\/drive)$/) ?? []
   const s = id ? sessions.get(id) : undefined
   const isInternalPw = Boolean(s && rest === '/cdp' && s.verifyInternalNonce(req.headers['x-rf-internal']))
-  if (!client || !s || s.client !== client.name || s.closing || (s.starting && !isInternalPw) || !s.wsPath) {
+  if (!client || !s || s.client !== client.name || !s.wsPath || !(s.phase === 'active' || (s.phase === 'starting' && isInternalPw))) {
     return socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n')
   }
 
@@ -562,7 +527,7 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
       handedOff = true
       up.off('data', onUpData)
       const statusLine = respBuf.subarray(0, respBuf.indexOf('\r\n')).toString('latin1')
-      if (/^HTTP\/1\.[01] 101\b/.test(statusLine) && !socket.destroyed && !s.closing) {
+      if (/^HTTP\/1\.[01] 101\b/.test(statusLine) && !socket.destroyed && s.phase === 'active') {
         driverStarted = true
         s.onDriverStart()
       }
@@ -587,19 +552,17 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
 const shutdown = async () => {
   if (shuttingDown) return
   shuttingDown = true
-  clearTimeout(drainTimer)
+  const wasListening = server.listening
   clearInterval(blocklistInterval)
   for (const s of sessions.values()) {
     clearTimeout(s.timer)
     s.timer = undefined
-    clearTimeout(s.gcTimer)
-    s.gcTimer = undefined
     s.destroyActiveUpgrades(true)
     s.proxy?.controller.stopAdmission()
   }
   server.close()
   server.closeAllConnections()
-  if (listeningSucceeded) {
+  if (wasListening) {
     try {
       await podman(['rm', '-f', '-t', '0', '--filter', `label=${label}`], undefined, 15_000)
     } catch {}
@@ -618,17 +581,16 @@ server.on('error', err => {
 })
 
 server.listen(port, host, () => {
-  listeningSucceeded = true
   void loadBlocklists()
   blocklistInterval = setInterval(loadBlocklists, 24 * 60 * 60_000)
   blocklistInterval.unref()
-  startupCleanupPromise = (async () => {
+  ready = (async () => {
     await podman(['rm', '-f', '-t', '0', '--filter', `label=${label}`], undefined, 30_000)
     fs.rmSync(runDir, { recursive: true, force: true })
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
-    startupCleanupDone = true
+    ready = undefined
   })()
-  startupCleanupPromise.then(() => {
+  ready.then(() => {
     if (!shuttingDown) console.log(`rollforward-browser listening on ${host}:${port}`)
   }, err => {
     console.error('startup cleanup failed:', err)
