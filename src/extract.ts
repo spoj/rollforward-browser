@@ -175,10 +175,30 @@ export function classifyGraphqlQuery(
   return { op: ops.length === 1 ? ops[0].kind : 'mixed', opNames, opKinds }
 }
 
-const SOAP_BODY_ROOT_RE = /<(?:[\w.-]+:)?Body(?:\s[^<>]*)?>\s*(?:<!--[\s\S]*?-->\s*)*<([\w.:-]+)/i
+const SOAP_BODY_OPEN_RE = /<(?:[\w.-]+:)?Body(?:\s[^<>]*)?>/i
+const SOAP_BODY_CHILD_RE = /<([\w.:-]+)/y
 
 export function extractSoapBodyRoot(xml: string): string | undefined {
-  return SOAP_BODY_ROOT_RE.exec(xml)?.[1]
+  const open = SOAP_BODY_OPEN_RE.exec(xml)
+  if (!open) return undefined
+  let pos = open.index + open[0].length
+  const len = xml.length
+  while (pos < len) {
+    const ch = xml.charCodeAt(pos)
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      pos++
+      continue
+    }
+    if (xml.startsWith('<!--', pos)) {
+      const end = xml.indexOf('-->', pos + 4)
+      if (end === -1) return undefined
+      pos = end + 3
+      continue
+    }
+    break
+  }
+  SOAP_BODY_CHILD_RE.lastIndex = pos
+  return SOAP_BODY_CHILD_RE.exec(xml)?.[1]
 }
 
 export type ExtractInput = {

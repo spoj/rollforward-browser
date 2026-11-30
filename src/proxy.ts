@@ -845,11 +845,11 @@ export function startProxy(
     socket.once('close', destroyUp)
     up.on('close', () => { activeUpstreams.delete(up); socket.off('close', destroyUp) })
     up.on('upgrade', (r, upSocket, upHead) => {
+      upSocket.on('error', () => { upSocket.destroy(); socket.destroy() })
       if (socket.destroyed || sealed) { upSocket.destroy(); return }
       activeUpstreams.add(upSocket)
       const destroyUpSock = () => upSocket.destroy()
       upSocket.on('close', () => { activeUpstreams.delete(upSocket); socket.off('close', destroyUpSock) })
-      upSocket.on('error', () => socket.destroy())
       socket.once('close', destroyUpSock)
       vault?.ingestSetCookie(r.headers['set-cookie'])
       commitUpgrade({ status: 101, dispatch: 'dispatched' })
@@ -908,13 +908,13 @@ export function startProxy(
   outer.on('checkContinue', handleContinue)
   outer.on('checkExpectation', handleExpectation)
   outer.on('connect', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
+    socket.on('error', () => socket.destroy())
     if (admissionStopped || sealed) {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n')
       return
     }
     activeTunnels.add(socket)
     socket.on('close', () => activeTunnels.delete(socket))
-    socket.on('error', () => socket.destroy())
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
     const start = (first: Buffer) => {
       if (admissionStopped || sealed) return socket.destroy()

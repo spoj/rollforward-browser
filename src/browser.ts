@@ -479,11 +479,27 @@ export class BrowserSession {
 }
 
 export function podman(args: string[], input?: Buffer) {
-  const p = spawn('podman', args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
-  p.stdin?.end(input)
-  const out: Buffer[] = [], err: Buffer[] = []
-  p.stdout.on('data', c => out.push(c))
-  p.stderr.on('data', c => err.push(c))
-  return new Promise<Buffer>((resolve, reject) => p.on('close', code =>
-    code ? reject(new Error(Buffer.concat(err).toString().trim())) : resolve(Buffer.concat(out))))
+  return new Promise<Buffer>((resolve, reject) => {
+    let settled = false
+    const done = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
+    const p = spawn('podman', args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+    const out: Buffer[] = [], err: Buffer[] = []
+    p.stdout.on('data', c => out.push(c))
+    p.stderr.on('data', c => err.push(c))
+    p.stdin?.on('error', () => {})
+    p.on('error', e => done(() => reject(e)))
+    p.on('close', (code, signal) => done(() => {
+      if (code !== 0 || signal !== null) {
+        const msg = Buffer.concat(err).toString().trim()
+        reject(new Error(msg || (signal ? `podman killed by ${signal}` : `podman exited with code ${code}`)))
+      } else {
+        resolve(Buffer.concat(out))
+      }
+    }))
+    p.stdin?.end(input)
+  })
 }

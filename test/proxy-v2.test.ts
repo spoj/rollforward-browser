@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
+import { Duplex } from 'node:stream'
 import tls from 'node:tls'
 import { BrowserSession } from '../src/browser.ts'
 import { loadBlocklists } from '../src/blocklists.ts'
@@ -319,4 +320,28 @@ test('seal() times out hanging storageState() and pw.close() and resolves prompt
   assert.equal(snap.sealed, true)
   assert.equal(snap.state, null)
   assert.ok(elapsed < 1000, `seal() should not hang (took ${elapsed.toFixed(0)}ms)`)
+})
+
+test('CONNECT after stopAdmission/finalizeAtSeal attaches socket error handler before 503 flush', async t => {
+  for (const mode of ['stopAdmission', 'finalizeAtSeal'] as const) {
+    const { proxy } = await setupHarness(t)
+    proxy.controller[mode]()
+
+    const written: Buffer[] = []
+    const sock = new Duplex({
+      read() {},
+      write(chunk, _enc, cb) {
+        written.push(Buffer.from(chunk))
+        cb(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
+      },
+    })
+
+    assert.doesNotThrow(() => {
+      proxy.emit('connect', { url: 't.example:443' } as http.IncomingMessage, sock as unknown as net.Socket, Buffer.alloc(0))
+    })
+    await new Promise(r => setImmediate(r))
+    assert.match(Buffer.concat(written).toString(), /^HTTP\/1\.1 503 Service Unavailable/)
+    assert.equal(sock.listenerCount('error') > 0, true, `${mode}: error listener attached`)
+    assert.equal(sock.destroyed, true, `${mode}: socket destroyed on RST`)
+  }
 })

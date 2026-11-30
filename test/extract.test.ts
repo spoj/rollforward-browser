@@ -5,6 +5,7 @@ import {
   classifyGraphqlQuery,
   decompressPrefix,
   extractSemantic,
+  extractSoapBodyRoot,
   normalizeContentType,
 } from '../src/extract.ts'
 
@@ -215,6 +216,26 @@ test('SOAP extractor parses Body root QName, flags SOAPAction mismatch, and stay
       isLive: false,
     })
     assert.ok(performance.now() - t0 < 20)
+  }
+
+  // Valid SOAP Body forms: prefixes, attributes, case-insensitivity, whitespace, comments
+  assert.equal(
+    extractSoapBodyRoot('<soapenv:Body id="b1" xmlns:ns="urn:x">\r\n  <!-- c1 --><!---->\t<!-- c2 -->\n  <ns:SubmitOrder><x/></ns:SubmitOrder></soapenv:Body>'),
+    'ns:SubmitOrder',
+  )
+  assert.equal(extractSoapBodyRoot('<BODY><Approve_1.2-3/></BODY>'), 'Approve_1.2-3')
+  assert.equal(extractSoapBodyRoot('<soap:Body><!-- unclosed <Op/>'), undefined)
+  assert.equal(extractSoapBodyRoot('<soap:Body><!--><Op/>'), undefined)
+  assert.equal(extractSoapBodyRoot('<soap:Body>  </soap:Body>'), undefined)
+
+  // Exponential ReDoS regression: repeated comments after <soap:Body> with no root tag
+  for (const redosInput of [
+    '<soap:Body>' + '<!-- --> '.repeat(40),
+    '<soap:Body>' + '<!-- --> '.repeat(40) + '</soap:Body>',
+  ]) {
+    const t0 = performance.now()
+    assert.equal(extractSoapBodyRoot(redosInput), undefined)
+    assert.ok(performance.now() - t0 < 50, 'extractSoapBodyRoot must run in linear time')
   }
 })
 
