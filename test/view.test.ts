@@ -24,13 +24,24 @@ function boot(search = '') {
     'hud-list': { replaceChildren() {} },
   }
   class FakeWS {
+    static CONNECTING = 0
+    static OPEN = 1
+    static CLOSING = 2
+    static CLOSED = 3
     url: string
+    readyState = FakeWS.CONNECTING
     onopen?: () => void
     onclose?: () => void
     onmessage?: (e: { data: string }) => void
     constructor(url: string) { this.url = url; ws = this }
-    send(raw: string) { sent.push(JSON.parse(raw)) }
-    close() { this.onclose?.() }
+    send(raw: string) {
+      if (this.readyState !== FakeWS.OPEN) throw new Error('InvalidStateError: WebSocket is not OPEN')
+      sent.push(JSON.parse(raw))
+    }
+    close() {
+      this.readyState = FakeWS.CLOSED
+      this.onclose?.()
+    }
   }
   const ctx = vm.createContext({
     document: {
@@ -47,6 +58,7 @@ function boot(search = '') {
     clearTimeout: () => {},
   })
   vm.runInContext(script, ctx)
+  ws.readyState = FakeWS.OPEN
   ws.onopen()
   const recv = (m: any) => ws.onmessage({ data: JSON.stringify(m) })
   const ackAttach = (sessionId: string) => {
@@ -54,7 +66,7 @@ function boot(search = '') {
     recv({ id: req.id, result: { sessionId } })
   }
   const flush = () => new Promise(r => setImmediate(r))
-  return { sent, buttons, recv, ackAttach, flush }
+  return { sent, buttons, elements, getWs: () => ws, FakeWS, recv, ackAttach, flush }
 }
 
 test('watching auto-follows new tabs, respects manual pin, and falls back to newest tab on close', async () => {
@@ -148,11 +160,16 @@ test('Live View HUD polls /view/activity with textContent-only DOM, suppresses o
       'hud-list': { replaceChildren: (...rows: any[]) => { createdRows.length = 0; createdRows.push(...rows) } },
     }
     class FakeWS {
+      static CONNECTING = 0
+      static OPEN = 1
+      static CLOSING = 2
+      static CLOSED = 3
+      readyState = FakeWS.OPEN
       onopen?: () => void
       onclose?: () => void
       onmessage?: (e: { data: string }) => void
       send() {}
-      close() {}
+      close() { this.readyState = FakeWS.CLOSED }
     }
     const ctx = vm.createContext({
       document: {
@@ -211,4 +228,63 @@ test('Live View HUD polls /view/activity with textContent-only DOM, suppresses o
   errHud.tick()
   await errHud.flush()
   assert.equal(errHud.fetched.length, 1, 'never polls again after 404')
+})
+
+test('mode switch detaches old WebSocket handlers, ignores stale socket messages while new socket is CONNECTING, and guards url Enter when not driving/attached', async () => {
+  const { sent, elements, getWs, FakeWS, recv, ackAttach, flush } = boot('')
+  recv({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 't1', type: 'page', title: 'Home', url: 'https://e1/home' } } })
+  ackAttach('s1'); await flush()
+
+  // While watching (not driving), Enter in URL bar must not send Page.navigate
+  const beforeUrl = sent.length
+  elements.url.value = 'https://e1/other'
+  elements.url.onkeydown({ key: 'Enter' })
+  assert.equal(sent.length, beforeUrl, 'url Enter ignored while watching')
+
+  // Capture old socket and its onmessage reference before switching to drive mode
+  const ws1 = getWs()
+  const staleOnMessage = ws1.onmessage
+  const staleOnOpen = ws1.onopen
+  const staleOnClose = ws1.onclose
+
+  elements.drive.onclick()
+  // Old socket handlers must be cleared immediately
+  assert.equal(ws1.onopen, null)
+  assert.equal(ws1.onmessage, null)
+  assert.equal(ws1.onclose, null)
+
+  const ws2 = getWs()
+  assert.notEqual(ws2, ws1)
+  assert.equal(ws2.readyState, FakeWS.CONNECTING)
+
+  // Firing stale ws1 events while ws2 is still CONNECTING must NOT throw InvalidStateError or corrupt ws2 state
+  const sentBeforeStale = sent.length
+  assert.doesNotThrow(() => {
+    staleOnMessage({ data: JSON.stringify({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 't1', type: 'page', title: 'Stale', url: 'https://e1/stale' } } }) })
+    staleOnOpen()
+    staleOnClose()
+  })
+  assert.equal(sent.length, sentBeforeStale, 'stale ws1 handlers sent nothing on CONNECTING ws2')
+
+  // Enter in URL bar while driving but before session attached must be ignored
+  elements.url.value = 'https://e1/nav'
+  elements.url.onkeydown({ key: 'Enter' })
+  assert.equal(sent.length, sentBeforeStale, 'url Enter ignored before session attached')
+
+  // Now ws2 opens and receives targetCreated -> must attach and start screencast cleanly
+  ws2.readyState = FakeWS.OPEN
+  ws2.onopen()
+  recv({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 't1', type: 'page', title: 'Home', url: 'https://e1/home' } } })
+  assert.equal(sent.at(-1).method, 'Target.attachToTarget')
+  assert.equal(sent.at(-1).params.targetId, 't1')
+  ackAttach('s2'); await flush()
+  assert.equal(sent.at(-1).method, 'Page.startScreencast')
+  assert.equal(sent.at(-1).sessionId, 's2')
+
+  // Now driving with attached session -> url Enter sends Page.navigate
+  elements.url.value = 'e1/next'
+  elements.url.onkeydown({ key: 'Enter' })
+  assert.equal(sent.at(-1).method, 'Page.navigate')
+  assert.equal(sent.at(-1).params.url, 'https://e1/next')
+  assert.equal(sent.at(-1).sessionId, 's2')
 })

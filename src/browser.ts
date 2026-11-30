@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import { chromium, type Browser, type Page } from 'playwright-core'
 import { CdpSessionTap, type CdpEntry } from './cdp-tap.ts'
 import { page } from './page.ts'
@@ -89,11 +90,44 @@ const noPasskeys = `(() => {
   }
 })()`
 
-const cdpVersion = (sock: string) => new Promise<string>((resolve, reject) =>
-  http.get({ socketPath: sock, path: '/json/version' }, res => {
+export const cdpVersion = (sock: string, timeoutMs = 2_000) => new Promise<string>((resolve, reject) => {
+  let settled = false
+  const finish = (fn: () => void) => {
+    if (settled) return
+    settled = true
+    fn()
+  }
+  const req = http.get({ socketPath: sock, path: '/json/version' }, res => {
     let body = ''
-    res.on('data', c => body += c).on('end', () => resolve(new URL(JSON.parse(body).webSocketDebuggerUrl).pathname))
-  }).on('error', reject))
+    let bodyBytes = 0
+    res.on('data', (c: Buffer) => {
+      bodyBytes += c.length
+      if (bodyBytes > 256 * 1024) {
+        req.destroy(new Error('cdpVersion response too large'))
+        return
+      }
+      body += c.toString('utf8')
+    })
+    res.on('error', err => finish(() => reject(err)))
+    res.on('aborted', () => finish(() => reject(new Error('cdpVersion response aborted'))))
+    res.on('close', () => {
+      if (!res.complete) finish(() => reject(new Error('cdpVersion response truncated')))
+    })
+    res.on('end', () => finish(() => {
+      try {
+        const parsed = JSON.parse(body)
+        if (!parsed || typeof parsed.webSocketDebuggerUrl !== 'string') {
+          throw new Error('cdpVersion missing webSocketDebuggerUrl')
+        }
+        resolve(new URL(parsed.webSocketDebuggerUrl).pathname)
+      } catch (err) {
+        reject(err)
+      }
+    }))
+  })
+  req.setTimeout(timeoutMs, () => req.destroy(new Error('cdpVersion timeout')))
+  req.on('error', err => finish(() => reject(err)))
+})
 
 export type BrowserSessionOptions = {
   auditV2?: AuditV2Config
@@ -129,6 +163,9 @@ export class BrowserSession {
   private lastShotAt = 0
   private lastJpeg?: Buffer
   private containerStarted = false
+  private podmanRunPromise?: Promise<unknown>
+  private externalUpgradeSockets = new Set<net.Socket>()
+  private internalUpgradeSockets = new Set<net.Socket>()
   private shotTimer?: NodeJS.Timeout
   private shotPage?: Page
   private shotTrigger: ShotTrigger = 'nav'
@@ -152,9 +189,34 @@ export class BrowserSession {
     this.vault = new SecretVault()
 
     if (site.headers) {
-      for (const val of Object.values(site.headers)) {
+      for (const [name, val] of Object.entries(site.headers)) {
+        if (typeof val !== 'string') continue
         this.vault.addTrustedHeader(val)
+        const lower = name.toLowerCase()
+        if (lower === 'authorization') {
+          const trimmed = val.trim()
+          if (trimmed) this.vault.addTrustedHeader(trimmed)
+          const stripped = trimmed.replace(/^(?:Bearer|Basic|Token)\s+/i, '').trim()
+          if (stripped && stripped !== trimmed) this.vault.addTrustedHeader(stripped)
+        } else if (lower === 'cookie') {
+          for (const part of val.split(';')) {
+            const eq = part.indexOf('=')
+            if (eq < 0) continue
+            const attr = part.slice(0, eq).trim().toLowerCase()
+            if (attr === 'path' || attr === 'domain' || attr === 'expires' || attr === 'max-age' || attr === 'samesite') continue
+            const raw = part.slice(eq + 1).trim()
+            if (!raw) continue
+            this.vault.addTrustedHeader(raw)
+            try {
+              const dec = decodeURIComponent(raw)
+              if (dec !== raw) this.vault.addTrustedHeader(dec)
+            } catch {}
+          }
+        }
       }
+    }
+    if (site.via?.token) {
+      this.vault.addTrustedHeader(site.via.token)
     }
 
     if (this.auditV2.cdp !== false) {
@@ -168,6 +230,25 @@ export class BrowserSession {
 
   isSealed(): boolean {
     return this.sealedSnapshot !== undefined
+  }
+
+  registerUpgradeSocket(sock: net.Socket, internal = false): void {
+    const set = internal ? this.internalUpgradeSockets : this.externalUpgradeSockets
+    if (this.stopped && !internal) {
+      sock.destroy()
+      return
+    }
+    set.add(sock)
+    sock.once('close', () => set.delete(sock))
+  }
+
+  destroyActiveUpgrades(includeInternal = false): void {
+    for (const sock of [...this.externalUpgradeSockets]) sock.destroy()
+    this.externalUpgradeSockets.clear()
+    if (includeInternal) {
+      for (const sock of [...this.internalUpgradeSockets]) sock.destroy()
+      this.internalUpgradeSockets.clear()
+    }
   }
 
   isLiveOrCooldown(): boolean {
@@ -261,8 +342,9 @@ export class BrowserSession {
   }
 
   async start(state: unknown, cdpUrl: string, headers: Record<string, string>) {
+    if (this.stopped) throw new Error('session stopped before startup')
     if (state) this.vault.ingestStorageState(state)
-    fs.mkdirSync(this.dir, { mode: 0o700 })
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 })
     const proxyOpts = {
       auditV2: this.auditV2,
       vault: this.vault,
@@ -280,16 +362,32 @@ export class BrowserSession {
       () => this.driverGen,
       proxyOpts,
     )
+    await this.proxy.ready
+    if (this.stopped) throw new Error('session stopped during startup')
     this.containerStarted = true
-    await podman(['run', '-d', '--rm', '--name', this.container, '--label', this.label, ...containerFlags, '-v', `${this.dir}:/run/rollforward-browser`, 'rollforward-browser', spki])
+    const runPromise = podman(['run', '-d', '--rm', '--name', this.container, '--label', this.label, ...containerFlags, '-v', `${this.dir}:/run/rollforward-browser`, 'rollforward-browser', spki])
+    this.podmanRunPromise = runPromise
+    try {
+      await runPromise
+    } finally {
+      if (this.podmanRunPromise === runPromise) this.podmanRunPromise = undefined
+    }
+    if (this.stopped) throw new Error('session stopped during startup')
     for (let i = 0; !this.wsPath; i++) {
+      if (this.stopped) throw new Error('session stopped during startup')
       this.wsPath = await cdpVersion(this.cdpSocket).catch(e => { if (i === 100) throw e; return '' })
       if (!this.wsPath) await new Promise(r => setTimeout(r, 100))
     }
-    this.pw = await chromium.connectOverCDP(cdpUrl, {
+    if (this.stopped) throw new Error('session stopped during startup')
+    const pw = await chromium.connectOverCDP(cdpUrl, {
       headers: { ...headers, 'x-rf-internal': this.internalNonce },
       noDefaults: true,
     })
+    if (this.stopped) {
+      await withTimeout(pw.close(), this.opts.sealTimeoutMs ?? SEAL_STEP_TIMEOUT_MS, undefined)
+      throw new Error('session stopped during startup')
+    }
+    this.pw = pw
     const ctx = this.pw.contexts()[0]
     await ctx.addInitScript(noPasskeys)
     if (state) await ctx.setStorageState(state as any)
@@ -406,17 +504,26 @@ export class BrowserSession {
     this.sealedAt = Date.now()
     clearTimeout(this.shotTimer)
     this.shotTimer = undefined
+    this.destroyActiveUpgrades(false)
 
     const pSnap = this.proxy?.controller.finalizeAtSeal() ?? { logCursor: 0, droppedGets: 0, refusedFull: 0 }
 
     const timeoutMs = this.opts.sealTimeoutMs ?? SEAL_STEP_TIMEOUT_MS
     let state: unknown = null
     try {
-      state = this.pw?.isConnected() ? await withTimeout(this.pw.contexts()[0].storageState(), timeoutMs, null) : null
+      const ctx = this.pw?.isConnected() ? this.pw.contexts()[0] : undefined
+      state = ctx ? await withTimeout(ctx.storageState(), timeoutMs, null) : null
     } finally {
       if (this.pw) await withTimeout(this.pw.close(), timeoutMs, undefined)
-      if (this.containerStarted) await podman(['rm', '-f', '-i', '-t', '0', this.container]).catch(() => {})
-      fs.rmSync(this.dir, { recursive: true, force: true })
+      this.destroyActiveUpgrades(true)
+      if (this.podmanRunPromise) await withTimeout(this.podmanRunPromise, timeoutMs, undefined)
+      if (this.containerStarted) {
+        const rmTimeoutMs = this.opts.sealTimeoutMs ?? 15_000
+        await podman(['rm', '-f', '-i', '-t', '0', this.container], undefined, rmTimeoutMs).catch(() => {})
+      }
+      try {
+        fs.rmSync(this.dir, { recursive: true, force: true })
+      } catch {}
     }
 
     const cSnap = this.cdpTap?.seal() ?? { cdpCursor: 0, droppedCdp: 0 }
@@ -469,24 +576,223 @@ export class BrowserSession {
     await this.pw!.contexts()[0].pages().at(-1)!.reload({ waitUntil: 'commit' })
   }
 
-  readFile(path: string) {
-    return podman(['exec', this.container, 'cat', '--', path])
+  streamReadFile(filePath: string, res: http.ServerResponse, maxBytes = 100 * 1024 * 1024, timeoutMs = 60_000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let started = false
+      let total = 0
+      let timedOut = false
+      let tooLarge = false
+      let aborted = false
+      const errChunks: Buffer[] = []
+      let errBytes = 0
+      const script = 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "no such file" >&2; exit 44; fi; if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 40; fi; exec cat -- "$1"'
+      const p = spawn('podman', ['exec', this.container, 'sh', '-c', script, 'sh', filePath], { stdio: ['ignore', 'pipe', 'pipe'] })
+      const killChild = () => {
+        try { p.kill('SIGKILL') } catch {}
+      }
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        res.off('close', onResClose)
+        fn()
+      }
+      const onResClose = () => {
+        if (!res.writableFinished) {
+          aborted = true
+          killChild()
+          finish(() => resolve())
+        }
+      }
+      const timer = setTimeout(() => {
+        timedOut = true
+        killChild()
+        if (started) {
+          if (!res.destroyed) res.destroy()
+          finish(() => resolve())
+        } else {
+          finish(() => reject(Object.assign(new Error('file read timed out'), { status: 504 })))
+        }
+      }, timeoutMs)
+      timer.unref()
+      res.on('close', onResClose)
+      p.stderr.on('data', (c: Buffer) => {
+        if (errBytes < 4096) {
+          errChunks.push(c)
+          errBytes += c.length
+        }
+      })
+      p.stdout.on('data', (chunk: Buffer) => {
+        if (settled || aborted) return
+        total += chunk.length
+        if (total > maxBytes) {
+          tooLarge = true
+          killChild()
+          if (started) {
+            if (!res.destroyed) res.destroy()
+            finish(() => resolve())
+          } else {
+            finish(() => reject(Object.assign(new Error('file too large'), { status: 413 })))
+          }
+          return
+        }
+        if (!started) {
+          started = true
+          if (res.destroyed) {
+            aborted = true
+            killChild()
+            finish(() => resolve())
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        }
+        if (!res.write(chunk)) {
+          p.stdout.pause()
+          res.once('drain', () => { if (!settled && !aborted) p.stdout.resume() })
+        }
+      })
+      p.on('error', err => {
+        if (started) {
+          if (!res.destroyed) res.destroy()
+          finish(() => resolve())
+        } else {
+          finish(() => reject(err))
+        }
+      })
+      p.on('close', (code, signal) => {
+        if (settled || aborted || timedOut || tooLarge) return
+        if (code === 0 && signal === null) {
+          if (!started) {
+            started = true
+            if (!res.destroyed) res.writeHead(200, { 'content-type': 'application/octet-stream' })
+          }
+          if (!res.destroyed) res.end()
+          finish(() => resolve())
+        } else {
+          const msg = Buffer.concat(errChunks).toString().trim() || (signal ? `podman killed by ${signal}` : `podman exited with code ${code}`)
+          if (started) {
+            if (!res.destroyed) res.destroy()
+            finish(() => resolve())
+          } else {
+            const status = code === 40 ? 400 : 404
+            finish(() => reject(Object.assign(new Error(msg), { status })))
+          }
+        }
+      })
+    })
   }
 
-  async writeFile(path: string, data: Buffer) {
-    await podman(['exec', '-i', this.container, 'sh', '-c', 'mkdir -p "$(dirname "$1")" && cat > "$1"', 'sh', path], data)
+  streamWriteFile(filePath: string, req: http.IncomingMessage, res: http.ServerResponse, maxBytes = 50 * 1024 * 1024, timeoutMs = 60_000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const cl = Number(req.headers['content-length'])
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        req.resume()
+        reject(Object.assign(new Error('payload too large'), { status: 413 }))
+        return
+      }
+      let settled = false
+      let total = 0
+      const errChunks: Buffer[] = []
+      let errBytes = 0
+      const script = 'if [ -L "$1" ] || [ -d "$1" ]; then echo "cannot write to symlink or directory" >&2; exit 40; fi; mkdir -p -- "$(dirname "$1")" && cat > "$1"'
+      const p = spawn('podman', ['exec', '-i', this.container, 'sh', '-c', script, 'sh', filePath], { stdio: ['pipe', 'ignore', 'pipe'] })
+      const killChild = () => {
+        try { p.stdin.destroy() } catch {}
+        try { p.kill('SIGKILL') } catch {}
+      }
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        req.off('data', onData)
+        req.off('end', onEnd)
+        req.off('error', onReqError)
+        req.off('aborted', onAborted)
+        res.off('close', onResClose)
+        fn()
+      }
+      const timer = setTimeout(() => {
+        killChild()
+        finish(() => reject(Object.assign(new Error('file write timed out'), { status: 504 })))
+      }, timeoutMs)
+      timer.unref()
+      const onData = (chunk: Buffer) => {
+        if (settled) return
+        total += chunk.length
+        if (total > maxBytes) {
+          req.pause()
+          killChild()
+          finish(() => reject(Object.assign(new Error('payload too large'), { status: 413 })))
+          return
+        }
+        if (!p.stdin.destroyed && !p.stdin.write(chunk)) {
+          req.pause()
+          p.stdin.once('drain', () => { if (!settled) req.resume() })
+        }
+      }
+      const onEnd = () => {
+        if (!p.stdin.destroyed) p.stdin.end()
+      }
+      const onReqError = (err: Error) => {
+        killChild()
+        finish(() => reject(err))
+      }
+      const onAborted = () => {
+        killChild()
+        finish(() => reject(Object.assign(new Error('request aborted'), { status: 400 })))
+      }
+      const onResClose = () => {
+        if (!res.writableFinished && !settled) {
+          killChild()
+          finish(() => reject(Object.assign(new Error('client closed connection'), { status: 499 })))
+        }
+      }
+      p.stdin.on('error', () => {})
+      p.stderr.on('data', (c: Buffer) => {
+        if (errBytes < 4096) {
+          errChunks.push(c)
+          errBytes += c.length
+        }
+      })
+      p.on('error', err => finish(() => reject(err)))
+      p.on('close', (code, signal) => finish(() => {
+        if (code === 0 && signal === null) {
+          resolve()
+        } else {
+          const msg = Buffer.concat(errChunks).toString().trim() || (signal ? `podman killed by ${signal}` : `podman exited with code ${code}`)
+          const status = code === 40 ? 400 : 500
+          reject(Object.assign(new Error(msg), { status }))
+        }
+      }))
+      req.on('data', onData)
+      req.on('end', onEnd)
+      req.on('error', onReqError)
+      req.on('aborted', onAborted)
+      res.on('close', onResClose)
+      if (req.readableEnded) onEnd()
+    })
   }
 }
 
-export function podman(args: string[], input?: Buffer) {
+export function podman(args: string[], input?: Buffer, timeoutMs?: number) {
   return new Promise<Buffer>((resolve, reject) => {
     let settled = false
+    let timer: NodeJS.Timeout | undefined
     const done = (fn: () => void) => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
       fn()
     }
     const p = spawn('podman', args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+    if (timeoutMs && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try { p.kill('SIGKILL') } catch {}
+        done(() => reject(new Error(`podman timed out after ${timeoutMs}ms`)))
+      }, timeoutMs)
+      timer.unref()
+    }
     const out: Buffer[] = [], err: Buffer[] = []
     p.stdout.on('data', c => out.push(c))
     p.stderr.on('data', c => err.push(c))

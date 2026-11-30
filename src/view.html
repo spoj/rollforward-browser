@@ -53,6 +53,7 @@ const initialDrive = new URLSearchParams(location.search).has('drive')
 let ws, nextId, pending, targets, current, session, meta, pinned = false, showGen = 0, driving = initialDrive, typed = ''
 
 const send = (method, params = {}, sessionId) => new Promise(resolve => {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return resolve(undefined)
   const id = nextId++
   pending.set(id, resolve)
   ws.send(JSON.stringify({ id, method, params, sessionId }))
@@ -60,10 +61,18 @@ const send = (method, params = {}, sessionId) => new Promise(resolve => {
 
 function connect() {
   nextId = 1, pending = new Map(), targets = new Map(), current = session = null, pinned = false, showGen++
-  ws = new WebSocket(new URL(driving ? 'view/drive' : 'view/watch', location.href).href.replace(/^http/, 'ws'))
-  ws.onopen = () => send('Target.setDiscoverTargets', { discover: true })
-  ws.onclose = () => document.title = 'Live view (disconnected)'
-  ws.onmessage = e => {
+  const sock = new WebSocket(new URL(driving ? 'view/drive' : 'view/watch', location.href).href.replace(/^http/, 'ws'))
+  ws = sock
+  sock.onopen = () => {
+    if (sock !== ws) return
+    send('Target.setDiscoverTargets', { discover: true })
+  }
+  sock.onclose = () => {
+    if (sock !== ws) return
+    document.title = 'Live view (disconnected)'
+  }
+  sock.onmessage = e => {
+    if (sock !== ws) return
     const m = JSON.parse(e.data)
     if (m.id) return pending.get(m.id)?.(m.result), pending.delete(m.id)
     if (m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') {
@@ -253,15 +262,17 @@ kb.oninput = () => {
   typed = kb.value
 }
 url.onkeydown = e => {
-  if (e.key !== 'Enter') return
+  if (!driving || !session || e.key !== 'Enter') return
   send('Page.navigate', { url: /^\w+:/.test(url.value) ? url.value : 'https://' + url.value }, session)
   kb.focus()
 }
 driveButton.onclick = () => {
   driving = !driving
   kb.blur()
-  ws.onclose = null
-  ws.close()
+  if (ws) {
+    ws.onopen = ws.onmessage = ws.onclose = null
+    ws.close()
+  }
   connect()
 }
 driveButton.hidden = new URLSearchParams(location.search).has('watch')

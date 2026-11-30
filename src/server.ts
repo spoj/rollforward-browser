@@ -14,6 +14,10 @@ const port = Number(process.env.BROWSER_PORT ?? 8797)
 const host = process.env.BROWSER_HOST ?? '127.0.0.1'
 const postTtlGcMs = Number(process.env.BROWSER_POST_TTL_GC_MS ?? 25 * 60_000)
 const maxSealedPerClient = Number(process.env.BROWSER_MAX_SEALED_PER_CLIENT ?? 8)
+const drainDurationMs = Number(process.env.BROWSER_DRAIN_MS ?? 30 * 60_000)
+const MAX_JSON_BODY_BYTES = Number(process.env.BROWSER_MAX_JSON_BYTES ?? 2 * 1024 * 1024)
+const MAX_FILE_READ_BYTES = Number(process.env.BROWSER_MAX_FILE_READ_BYTES ?? 100 * 1024 * 1024)
+const MAX_FILE_UPLOAD_BYTES = Number(process.env.BROWSER_MAX_FILE_UPLOAD_BYTES ?? 50 * 1024 * 1024)
 
 const keys = process.env.BROWSER_KEYS ?? (process.env.BROWSER_KEY ? `default:${process.env.BROWSER_KEY}` : '')
 if (!keys.trim()) throw new Error('BROWSER_KEYS or BROWSER_KEY must be set')
@@ -31,6 +35,7 @@ const byteBudget = new ByteBudget()
 
 type Session = BrowserSession & {
   client: string
+  starting?: boolean
   expires?: number
   timer?: NodeJS.Timeout
   gcTimer?: NodeJS.Timeout
@@ -43,12 +48,70 @@ const sessions = new Map<string, Session>()
 // collected with DELETE, its request log with it, or 30 minutes have passed, GET /drained answers 200, for the update to move it and
 // restart the service.
 let drainUntil = 0
-process.on('SIGUSR2', () => { drainUntil ||= Date.now() + 30 * 60_000 })
+let drainTimer: NodeJS.Timeout | undefined
+let shuttingDown = false
+let listeningSucceeded = false
+let startupCleanupDone = false
+let startupCleanupPromise: Promise<void> | undefined
+let blocklistInterval: NodeJS.Timeout | undefined
+
+process.on('SIGUSR2', () => {
+  if (drainUntil > Date.now()) return
+  drainUntil = Date.now() + drainDurationMs
+  clearTimeout(drainTimer)
+  drainTimer = setTimeout(() => {
+    drainUntil = 0
+    drainTimer = undefined
+  }, drainDurationMs)
+  drainTimer.unref()
+})
 
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
 const json = (res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>) =>
   res.writeHead(status, { 'content-type': 'application/json', ...extraHeaders }).end(JSON.stringify(body))
-const body = async (req: http.IncomingMessage) => Buffer.concat(await req.toArray())
+const body = (req: http.IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES) => new Promise<Buffer>((resolve, reject) => {
+  const cl = Number(req.headers['content-length'])
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    req.resume()
+    reject(fail(413, 'payload too large'))
+    return
+  }
+  const chunks: Buffer[] = []
+  let total = 0
+  let settled = false
+  const done = (fn: () => void) => {
+    if (settled) return
+    settled = true
+    req.off('data', onData)
+    req.off('end', onEnd)
+    req.off('error', onError)
+    req.off('aborted', onAborted)
+    fn()
+  }
+  const onData = (chunk: Buffer) => {
+    total += chunk.length
+    if (total > maxBytes) {
+      req.pause()
+      done(() => reject(fail(413, 'payload too large')))
+      return
+    }
+    chunks.push(chunk)
+  }
+  const onEnd = () => done(() => resolve(Buffer.concat(chunks, total)))
+  const onError = (err: Error) => done(() => reject(err))
+  const onAborted = () => done(() => reject(fail(400, 'request aborted')))
+  req.on('data', onData)
+  req.on('end', onEnd)
+  req.on('error', onError)
+  req.on('aborted', onAborted)
+})
+const parseJson = (buf: Buffer) => {
+  try {
+    return JSON.parse(buf.toString())
+  } catch {
+    throw fail(400, 'invalid json')
+  }
+}
 const names = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^(\*\.)?[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
 const exactNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
 
@@ -68,14 +131,14 @@ const sealSession = (s: Session, scheduleGc = false): Promise<SealSnapshot> => {
     s.closing = s.seal()
   }
   if (scheduleGc && !s.reaping && !s.gcTimer) {
-    void s.closing.then(() => {
+    void s.closing.catch(() => {}).finally(() => {
       if (!sessions.has(s.id) || s.reaping || s.gcTimer) return
       s.gcTimer = setTimeout(() => {
-        if (!sessions.has(s.id) || !s.isSealed()) return
+        if (!sessions.has(s.id) || !s.closing) return
         deleteSession(s)
       }, postTtlGcMs)
       s.gcTimer.unref()
-    }).catch(() => {})
+    })
   }
   return s.closing
 }
@@ -131,13 +194,18 @@ async function open(spec: any, client: typeof clients[number]) {
   if (siteCfg.open && !blocklist) throw fail(503, 'blocklists not loaded yet')
   checkSealedCap(client.name)
 
+  if (!startupCleanupDone && startupCleanupPromise) {
+    await startupCleanupPromise
+  }
+  if (shuttingDown) throw fail(503, 'shutting down')
+
   const id = crypto.randomBytes(8).toString('hex')
   const s: Session = Object.assign(
     new BrowserSession(id, `${runDir}/${id}`, label, siteCfg, spec.audit === true, {
       auditV2,
       byteBudget,
     }),
-    { client: client.name },
+    { client: client.name, starting: true },
   )
   sessions.set(id, s)
   try {
@@ -151,6 +219,15 @@ async function open(spec: any, client: typeof clients[number]) {
     }
     throw e
   }
+  if (s.reaping || s.closing || !sessions.has(id) || shuttingDown) {
+    try {
+      await sealSession(s)
+    } finally {
+      deleteSession(s)
+    }
+    throw fail(410, 'session closed')
+  }
+  s.starting = false
   const ttl = (spec.ttl_s ?? 3600) * 1000
   s.expires = Date.now() + ttl
   s.timer = setTimeout(() => {
@@ -177,6 +254,7 @@ async function open(spec: any, client: typeof clients[number]) {
 }
 
 async function route(req: http.IncomingMessage, res: http.ServerResponse) {
+  if (shuttingDown) throw fail(503, 'shutting down')
   const hash = crypto.hash('sha256', req.headers.authorization ?? '', 'buffer')
   const client = clients.find(c => crypto.timingSafeEqual(c.hash, hash))
   if (!client) throw fail(401, 'bad key')
@@ -190,13 +268,19 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     if (!blocklist) throw fail(503, 'blocklists not loaded yet')
     return json(res, 200, Object.fromEntries(searchParams.getAll('host').map(host => [host, isBlocked(domainToASCII(host))])))
   }
-  if (pathname === '/drained' && req.method === 'GET') return json(res, drainUntil && (!sessions.size || Date.now() > drainUntil) ? 200 : 503, { open: sessions.size })
-  if (pathname === '/sessions' && req.method === 'POST' && drainUntil) throw fail(503, 'updating: try again in a few minutes')
-  if (pathname === '/sessions' && req.method === 'POST') return json(res, 201, await open(JSON.parse((await body(req)).toString()), client))
-  if (pathname === '/sessions' && req.method === 'GET') return json(res, 200, [...sessions.values()].filter(s => s.client === client.name).map(s => ({ id: s.id, expires: s.expires, closed: !!s.closing })))
+  if (drainUntil && drainUntil <= Date.now()) {
+    drainUntil = 0
+    clearTimeout(drainTimer)
+    drainTimer = undefined
+  }
+  const draining = drainUntil > Date.now()
+  if (pathname === '/drained' && req.method === 'GET') return json(res, draining && !sessions.size ? 200 : 503, { open: sessions.size })
+  if (pathname === '/sessions' && req.method === 'POST' && draining) throw fail(503, 'updating: try again in a few minutes')
+  if (pathname === '/sessions' && req.method === 'POST') return json(res, 201, await open(parseJson(await body(req, MAX_JSON_BODY_BYTES)), client))
+  if (pathname === '/sessions' && req.method === 'GET') return json(res, 200, [...sessions.values()].filter(s => s.client === client.name && !s.starting).map(s => ({ id: s.id, expires: s.expires, closed: !!s.closing })))
   const [, id, rest] = pathname.match(/^\/sessions\/([^/]+)(.*)$/) ?? []
   const s = sessions.get(id)
-  if (!s || s.client !== client.name) throw fail(404, 'no such session')
+  if (!s || s.client !== client.name || s.starting) throw fail(404, 'no such session')
   if (s.reaping) throw fail(410, 'session closed')
 
   // Routes available on sealed / TTL-expired sessions for draining
@@ -261,7 +345,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   }
   if (rest === '/page' && req.method === 'GET') return json(res, 200, await s.page())
   if (rest === '/hosts' && req.method === 'PUT') {
-    const { hosts } = JSON.parse((await body(req)).toString())
+    const { hosts } = parseJson(await body(req, MAX_JSON_BODY_BYTES))
     if (!names(hosts)) throw fail(400, 'hosts: names such as sso.example.com, or *.example.com for any under it')
     s.site.hosts = hosts
     return json(res, 200, { hosts })
@@ -272,21 +356,30 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     return res.writeHead(200, { 'content-type': 'image/png' }).end(png)
   }
   if (rest.startsWith('/files/')) {
-    const path = decodeURIComponent(rest.slice('/files'.length))
+    let path: string
+    try {
+      path = decodeURIComponent(rest.slice('/files'.length))
+    } catch {
+      throw fail(400, 'invalid file path')
+    }
+    if (!path || path.includes('\0')) throw fail(400, 'invalid file path')
     if (req.method === 'GET') {
-      const data = await s.readFile(path).catch(e => { throw fail(404, e.message) })
-      return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(data)
+      await s.streamReadFile(path, res, MAX_FILE_READ_BYTES)
+      return
     }
     if (req.method === 'PUT') {
-      await s.writeFile(path, await body(req))
+      await s.streamWriteFile(path, req, res, MAX_FILE_UPLOAD_BYTES)
       return res.writeHead(204).end()
     }
   }
   throw fail(404, 'no such route')
 }
 
-const server = http.createServer((req, res) => route(req, res).catch(e =>
-  res.headersSent || res.destroyed ? res.destroy() : json(res, e.status ?? 500, { error: e.message })))
+const server = http.createServer((req, res) => route(req, res).catch(e => {
+  if (res.headersSent || res.destroyed) return res.destroy()
+  const status = e.status ?? 500
+  json(res, status, { error: e.message }, status === 413 ? { connection: 'close' } : undefined)
+}))
 
 // What a watcher may ask of the browser: its tabs, and a screencast of one.
 const WATCH = new Set(['Target.setDiscoverTargets', 'Target.attachToTarget', 'Target.detachFromTarget', 'Page.startScreencast', 'Page.stopScreencast', 'Page.screencastFrameAck'])
@@ -296,30 +389,52 @@ const WATCH = new Set(['Target.setDiscoverTargets', 'Target.attachToTarget', 'Ta
 // else, such as input, a script, or a frame unmasked, binary or in parts, ends the socket, so watching never drives.
 function watchOnly(socket: net.Socket, up: net.Socket, head: Buffer) {
   let buf = Buffer.alloc(0)
+  let waitingDrain = false
   const end = () => (socket.destroy(), up.destroy())
-  const take = (chunk: Buffer) => {
-    buf = Buffer.concat([buf, chunk])
-    for (;;) {
-      if (buf.length < 2) return
-      const n = buf[1] & 0x7f, at = n === 126 ? 4 : n === 127 ? 10 : 2
-      if (buf.length < at + 4) return
-      const len = n === 126 ? buf.readUInt16BE(2) : n === 127 ? Number(buf.readBigUInt64BE(2)) : n
-      if (!(buf[1] & 0x80) || len > 16_384) return end()
-      if (buf.length < at + 4 + len) return
-      const frame = buf.subarray(0, at + 4 + len), mask = frame.subarray(at, at + 4), data = Buffer.from(frame.subarray(at + 4).map((b, i) => b ^ mask[i % 4]))
-      buf = buf.subarray(frame.length)
-      if ((frame[0] & 0x0f) >= 8) {
-        up.write(frame)
-        continue
-      }
-      let m
-      try { m = JSON.parse(data.toString()) } catch {}
-      if (frame[0] !== 0x81 || !WATCH.has(m?.method)) return end()
-      const text = Buffer.from(JSON.stringify(m)), key = crypto.randomBytes(4)
-      up.write(Buffer.concat([Buffer.from(text.length < 126 ? [0x81, 0x80 | text.length] : [0x81, 0xfe, text.length >> 8, text.length & 255]), key, text.map((b, i) => b ^ key[i % 4])]))
+  const writeUp = (data: Buffer) => {
+    if (socket.destroyed || up.destroyed) return
+    if (!up.write(data) && !waitingDrain) {
+      waitingDrain = true
+      socket.pause()
+      up.once('drain', () => {
+        waitingDrain = false
+        if (!socket.destroyed && !up.destroyed) socket.resume()
+      })
     }
   }
-  take(head)
+  const take = (chunk: Buffer) => {
+    if (socket.destroyed || up.destroyed) return
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk
+    for (;;) {
+      if (buf.length < 2) return
+      const b0 = buf[0], b1 = buf[1]
+      const fin = (b0 & 0x80) !== 0
+      const rsv = b0 & 0x70
+      const opcode = b0 & 0x0f
+      const n = b1 & 0x7f, at = n === 126 ? 4 : n === 127 ? 10 : 2
+      if (buf.length < at + 4) return
+      const len = n === 126 ? buf.readUInt16BE(2) : n === 127 ? Number(buf.readBigUInt64BE(2)) : n
+      if (!(b1 & 0x80) || len > 16_384) return end()
+      if (buf.length < at + 4 + len) return
+      const frame = buf.subarray(0, at + 4 + len)
+      buf = buf.subarray(frame.length)
+      if (opcode >= 8) {
+        if (!fin || rsv !== 0 || opcode > 0x0a || len > 125) return end()
+        writeUp(frame)
+        continue
+      }
+      const mask = frame.subarray(at, at + 4)
+      const data = Buffer.from(frame.subarray(at + 4).map((b, i) => b ^ mask[i % 4]))
+      let m
+      try { m = JSON.parse(data.toString()) } catch {}
+      if (b0 !== 0x81 || !WATCH.has(m?.method)) return end()
+      const text = Buffer.from(JSON.stringify(m))
+      if (text.length > 16_384) return end()
+      const key = crypto.randomBytes(4)
+      writeUp(Buffer.concat([Buffer.from(text.length < 126 ? [0x81, 0x80 | text.length] : [0x81, 0xfe, text.length >> 8, text.length & 255]), key, text.map((b, i) => b ^ key[i % 4])]))
+    }
+  }
+  if (head.length) take(head)
   socket.on('data', take)
 }
 
@@ -327,19 +442,26 @@ function watchOnly(socket: net.Socket, up: net.Socket, head: Buffer) {
 // only what watching asks.
 server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
   socket.on('error', () => socket.destroy())
+  if (shuttingDown) return socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n')
   const hash = crypto.hash('sha256', req.headers.authorization ?? '', 'buffer')
   const client = clients.find(c => crypto.timingSafeEqual(c.hash, hash))
   const url = client ? URL.parse(req.url!, 'http://x') : null
   const [, id, rest] = url?.pathname.match(/^\/sessions\/([^/]+)(\/cdp|\/view\/watch|\/view\/drive)$/) ?? []
   const s = id ? sessions.get(id) : undefined
-  if (!client || !s || s.client !== client.name || s.closing) return socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n')
+  const isInternalPw = Boolean(s && rest === '/cdp' && s.verifyInternalNonce(req.headers['x-rf-internal']))
+  if (!client || !s || s.client !== client.name || s.closing || (s.starting && !isInternalPw) || !s.wsPath) {
+    return socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n')
+  }
 
-  const isInternalPw = rest === '/cdp' && s.verifyInternalNonce(req.headers['x-rf-internal'])
   const tapExternalCdp = rest === '/cdp' && !isInternalPw && Boolean(s.cdpTap)
   const tapDriveVault = rest === '/view/drive'
 
+  s.registerUpgradeSocket(socket, isInternalPw)
+  if (socket.destroyed) return
+
   const up = net.connect(s.cdpSocket)
   up.on('error', () => socket.destroy())
+  up.on('close', () => socket.destroy())
   socket.on('close', () => up.destroy())
 
   const headers: Record<string, unknown> = { ...req.headers, host: 'localhost' }
@@ -380,16 +502,95 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
     socket.pipe(up)
   }
 
-  up.pipe(socket)
   if (rest === '/view/drive') {
-    s.onDriverStart()
-    socket.on('close', () => s.onDriverEnd())
+    let respBuf = Buffer.alloc(0)
+    let driverStarted = false
+    let handedOff = false
+    const onUpData = (chunk: Buffer) => {
+      if (handedOff) return
+      respBuf = respBuf.length ? Buffer.concat([respBuf, chunk]) : chunk
+      const headerEnd = respBuf.indexOf('\r\n\r\n')
+      if (headerEnd === -1) {
+        if (respBuf.length > 16_384) {
+          up.off('data', onUpData)
+          socket.destroy()
+          up.destroy()
+        }
+        return
+      }
+      handedOff = true
+      up.off('data', onUpData)
+      const statusLine = respBuf.subarray(0, respBuf.indexOf('\r\n')).toString('latin1')
+      if (/^HTTP\/1\.[01] 101\b/.test(statusLine) && !socket.destroyed && !s.closing) {
+        driverStarted = true
+        s.onDriverStart()
+      }
+      if (!socket.destroyed) {
+        socket.write(respBuf)
+        up.pipe(socket)
+      }
+      respBuf = Buffer.alloc(0)
+    }
+    socket.on('close', () => {
+      if (driverStarted) {
+        driverStarted = false
+        s.onDriverEnd()
+      }
+    })
+    up.on('data', onUpData)
+  } else {
+    up.pipe(socket)
   }
 })
 
-void loadBlocklists()
-setInterval(loadBlocklists, 24 * 60 * 60_000)
-await podman(['rm', '-f', '-t', '0', '--filter', `label=${label}`])
-fs.rmSync(runDir, { recursive: true, force: true })
-fs.mkdirSync(runDir, { mode: 0o700 })
-server.listen(port, host, () => console.log(`rollforward-browser listening on ${host}:${port}`))
+const shutdown = async () => {
+  if (shuttingDown) return
+  shuttingDown = true
+  clearTimeout(drainTimer)
+  clearInterval(blocklistInterval)
+  for (const s of sessions.values()) {
+    clearTimeout(s.timer)
+    s.timer = undefined
+    clearTimeout(s.gcTimer)
+    s.gcTimer = undefined
+    s.destroyActiveUpgrades(true)
+    s.proxy?.controller.stopAdmission()
+  }
+  server.close()
+  server.closeAllConnections()
+  if (listeningSucceeded) {
+    try {
+      await podman(['rm', '-f', '-t', '0', '--filter', `label=${label}`], undefined, 15_000)
+    } catch {}
+    try {
+      fs.rmSync(runDir, { recursive: true, force: true })
+    } catch {}
+  }
+  process.exit(0)
+}
+process.on('SIGTERM', () => { void shutdown() })
+process.on('SIGINT', () => { void shutdown() })
+
+server.on('error', err => {
+  console.error(err)
+  process.exit(1)
+})
+
+server.listen(port, host, () => {
+  listeningSucceeded = true
+  void loadBlocklists()
+  blocklistInterval = setInterval(loadBlocklists, 24 * 60 * 60_000)
+  blocklistInterval.unref()
+  startupCleanupPromise = (async () => {
+    await podman(['rm', '-f', '-t', '0', '--filter', `label=${label}`], undefined, 30_000)
+    fs.rmSync(runDir, { recursive: true, force: true })
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    startupCleanupDone = true
+  })()
+  startupCleanupPromise.then(() => {
+    if (!shuttingDown) console.log(`rollforward-browser listening on ${host}:${port}`)
+  }, err => {
+    console.error('startup cleanup failed:', err)
+    process.exit(1)
+  })
+})

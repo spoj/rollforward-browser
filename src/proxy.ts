@@ -136,7 +136,10 @@ export type ProxyController = {
   clear: () => void
 }
 
-export type ProxyServer = http.Server & { controller: ProxyController }
+export type ProxyServer = http.Server & {
+  controller: ProxyController
+  ready: Promise<void>
+}
 
 export type Site = { hosts: string[], internalHosts?: string[], start_url?: string, headers?: Record<string, string>, public?: boolean, open?: boolean, except?: string[], via?: { url: string, token: string, hosts: string[] } }
 type Target = { scheme: string, authority: string }
@@ -152,7 +155,7 @@ const MAX_PAGE_BYTES = 4 * 1024 * 1024
 
 const internal = new net.BlockList(), never = new net.BlockList()
 for (const [a, n] of [['0.0.0.0', 8], ['127.0.0.0', 8], ['169.254.0.0', 16], ['168.63.129.16', 32]] as const) for (const l of [internal, never]) l.addSubnet(a, n, 'ipv4')
-for (const [a, n] of [['::', 127], ['fe80::', 10]] as const) for (const l of [internal, never]) l.addSubnet(a, n, 'ipv6')
+for (const [a, n] of [['::', 127], ['fe80::', 10], ['fd00:ec2::254', 128]] as const) for (const l of [internal, never]) l.addSubnet(a, n, 'ipv6')
 for (const [a, n] of [['10.0.0.0', 8], ['100.64.0.0', 10], ['172.16.0.0', 12], ['192.168.0.0', 16]] as const) internal.addSubnet(a, n, 'ipv4')
 internal.addSubnet('fc00::', 7, 'ipv6')
 
@@ -173,7 +176,17 @@ const plain = (socket: net.Socket) => {
   })
   socket.on('data', c => d.push(c) || socket.pause())
   socket.on('end', () => d.push(null))
+  socket.on('close', () => { if (!d.destroyed) d.destroy() })
+  socket.on('error', err => { if (!d.destroyed) d.destroy(err) })
   return d
+}
+
+const extractAuthorityHost = (authority: string): string => {
+  if (authority.startsWith('[')) {
+    const end = authority.indexOf(']')
+    return end >= 0 ? authority.slice(0, end + 1) : authority
+  }
+  return authority.split(':')[0]
 }
 
 function classifyMethod(method: string | undefined, headers: Record<string, string | string[] | undefined>) {
@@ -250,23 +263,54 @@ export function startProxy(
   if (site.via) {
     const viaCfg = site.via, proxy = new URL(viaCfg.url)
     if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') throw new Error('via.url: http://host:port or https://host:port')
+    const proxyIp = proxy.hostname.replace(/^\[(.*)\]$/, '$1')
+    const proxyServername = net.isIP(proxyIp) ? '' : proxy.hostname
     for (const [protocol, agent] of Object.entries(agents[2])) agent.createConnection = (connOpts, cb) => {
+      if (sealed || admissionStopped) {
+        cb(new Error('rollforward-browser: session sealed'))
+        return
+      }
+      let settled = false
+      const finish = (err: Error | null, sock?: net.Socket) => {
+        if (settled) return
+        settled = true
+        cb(err, sock)
+      }
       const authority = `${net.isIP(connOpts.host) === 6 ? `[${connOpts.host}]` : connOpts.host}:${connOpts.port}`
-      const connect = (proxy.protocol === 'https:' ? https : http).request(proxy, { method: 'CONNECT', path: authority, headers: { host: authority, 'proxy-authorization': `Bearer ${viaCfg.token}` }, agent: false })
+      const connect = (proxy.protocol === 'https:' ? https : http).request(proxy, {
+        method: 'CONNECT',
+        path: authority,
+        headers: { host: authority, 'proxy-authorization': `Bearer ${viaCfg.token}` },
+        agent: false,
+        ...(proxy.protocol === 'https:' ? { servername: proxyServername } : {}),
+      })
+      activeUpstreams.add(connect)
+      const cleanupConnect = () => activeUpstreams.delete(connect)
+      connect.on('close', cleanupConnect)
       const timer = setTimeout(() => connect.destroy(new Error('upstream proxy CONNECT: no answer in 30s')), 30_000)
+      timer.unref()
       connect.on('connect', (res, socket, head) => {
         clearTimeout(timer)
-        if (res.statusCode !== 200) {
+        cleanupConnect()
+        if (sealed || admissionStopped) {
+          socket.on('error', () => socket.destroy())
           socket.destroy()
-          cb(new Error(`upstream proxy CONNECT: ${res.statusCode}`))
+          finish(new Error('rollforward-browser: session sealed'))
+          return
+        }
+        if (res.statusCode !== 200) {
+          socket.on('error', () => socket.destroy())
+          socket.destroy()
+          finish(new Error(`upstream proxy CONNECT: ${res.statusCode}`))
           return
         }
         if (head.length) socket.unshift(head)
-        cb(null, protocol === 'https:' ? tls.connect({ ...connOpts, socket }) : socket)
+        finish(null, protocol === 'https:' ? tls.connect({ ...connOpts, socket }) : socket)
       })
       connect.on('error', e => {
         clearTimeout(timer)
-        cb(e)
+        cleanupConnect()
+        finish(e)
       })
       connect.end()
     }
@@ -313,12 +357,13 @@ export function startProxy(
       headers['transfer-encoding'] = 'chunked'
     }
     const strict = !allowInternal(url.hostname)
+    const rawHost = url.hostname.replace(/^\[(.*)\]$/, '$1')
     return {
       method: req.method,
       headers,
       lookup: lookup(strict),
       agent: agents[via(url.hostname) ? 2 : strict ? 1 : 0][url.protocol as 'http:'],
-      servername: net.isIP(url.hostname) ? undefined : url.hostname,
+      servername: net.isIP(rawHost) ? '' : url.hostname,
     }
   }
 
@@ -350,7 +395,7 @@ export function startProxy(
     const scrubbed = scrubDeep(draft, vault)
     const bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
     const avail = maxLogBytes - logBytes - inflightSiteWrites * MAX_ENTRY_BYTES
-    const isSiteWrite = scrubbed.isWrite && matches(site.hosts, scrubbed.authority.split(':')[0])
+    const isSiteWrite = scrubbed.isWrite && matches(site.hosts, extractAuthorityHost(scrubbed.authority))
 
     if (bytes > avail && !hadSiteWriteReservation) {
       if (!isSiteWrite) droppedGets++
@@ -705,8 +750,32 @@ export function startProxy(
 
       const headers = { ...r.headers }
       for (const h of hopByHop) delete headers[h]
-      if (!res.destroyed) {
-        res.writeHead(status, headers)
+      const failBadResponse = (msg: string) => {
+        reqDone = true; resDone = true
+        status = 502
+        errorMsg ||= msg
+        r.on('error', () => {})
+        r.destroy()
+        up.destroy()
+        if (!committed) finalizeOnce({})
+        else emitLate(true)
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(502, { 'content-type': 'text/plain' }).end('rollforward-browser: invalid upstream response\n')
+        } else if (!res.destroyed && !res.writableEnded) {
+          res.destroy()
+        }
+      }
+      if (status < 100 || status > 999) {
+        failBadResponse(`invalid upstream status ${status}`)
+        return
+      }
+      if (!res.headersSent && !res.destroyed) {
+        try {
+          res.writeHead(status, headers)
+        } catch (e: any) {
+          failBadResponse(e?.message ?? 'invalid upstream response')
+          return
+        }
         r.pipe(res)
       }
 
@@ -732,6 +801,20 @@ export function startProxy(
     })
     activeUpstreams.add(up)
     up.on('close', () => activeUpstreams.delete(up))
+    up.on('upgrade', (_r, upSock) => {
+      upSock.on('error', () => upSock.destroy())
+      upSock.destroy()
+      reqDone = true; resDone = true
+      status = 502
+      errorMsg ||= 'unexpected upstream 101 upgrade'
+      if (!committed) finalizeOnce({})
+      else emitLate(true)
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(502, { 'content-type': 'text/plain' }).end('rollforward-browser: unexpected upstream upgrade\n')
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.destroy()
+      }
+    })
 
     const onCancel = () => {
       if (reqDone && resDone) return
@@ -751,7 +834,7 @@ export function startProxy(
       else emitLate(true)
       if (!res.headersSent && !res.destroyed) {
         res.writeHead(502, { 'content-type': 'text/plain' }).end(`rollforward-browser: ${e.message}\n`)
-      } else if (!res.destroyed) {
+      } else if (!res.destroyed && !res.writableEnded) {
         res.destroy()
       }
     })
@@ -826,6 +909,11 @@ export function startProxy(
       reserved = true
     }
 
+    if (socket.destroyed) {
+      commitUpgrade({ status: 0, dispatch: 'not_dispatched', incomplete: true })
+      return
+    }
+
     activeInFlight.set(seq, {
       finalize: () => {
         if (committed) return
@@ -841,12 +929,19 @@ export function startProxy(
     dispatchState = 'dispatched'
     activeUpstreams.add(up)
     const destroyUp = () => up.destroy()
-    if (socket.destroyed) { up.destroy(); return }
-    socket.once('close', destroyUp)
+    up.on('error', e => {
+      commitUpgrade({ status: 502, error: scrubText(e.message).text, dispatch: 'dispatched' })
+      if (!socket.destroyed) socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+    })
     up.on('close', () => { activeUpstreams.delete(up); socket.off('close', destroyUp) })
+    socket.once('close', destroyUp)
     up.on('upgrade', (r, upSocket, upHead) => {
       upSocket.on('error', () => { upSocket.destroy(); socket.destroy() })
-      if (socket.destroyed || sealed) { upSocket.destroy(); return }
+      if (socket.destroyed || sealed) {
+        upSocket.destroy()
+        commitUpgrade({ status: 101, dispatch: 'dispatched', incomplete: true })
+        return
+      }
       activeUpstreams.add(upSocket)
       const destroyUpSock = () => upSocket.destroy()
       upSocket.on('close', () => { activeUpstreams.delete(upSocket); socket.off('close', destroyUpSock) })
@@ -861,11 +956,7 @@ export function startProxy(
     up.on('response', r => {
       r.resume()
       commitUpgrade({ status: r.statusCode ?? 0, dispatch: 'dispatched' })
-      socket.end(`HTTP/1.1 ${r.statusCode} ${r.statusMessage}\r\nconnection: close\r\n\r\n`)
-    })
-    up.on('error', e => {
-      commitUpgrade({ status: 502, error: scrubText(e.message).text, dispatch: 'dispatched' })
-      socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+      if (!socket.destroyed) socket.end(`HTTP/1.1 ${r.statusCode} ${r.statusMessage}\r\nconnection: close\r\n\r\n`)
     })
     up.end()
   }
@@ -899,11 +990,32 @@ export function startProxy(
   }
 
   const inner = http.createServer(forward)
+  inner.on('error', () => {})
   inner.on('upgrade', forwardUpgrade)
   inner.on('checkContinue', handleContinue)
   inner.on('checkExpectation', handleExpectation)
 
   const outer = http.createServer(forward) as ProxyServer
+  let settledReady = false
+  let resolveReady!: () => void
+  let rejectReady!: (err: Error) => void
+  const ready = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve
+    rejectReady = reject
+  })
+  ready.catch(() => {})
+  outer.ready = ready
+  outer.once('listening', () => {
+    if (settledReady) return
+    settledReady = true
+    resolveReady()
+  })
+  outer.on('error', (err: Error) => {
+    if (!settledReady) {
+      settledReady = true
+      rejectReady(err)
+    }
+  })
   outer.on('upgrade', forwardUpgrade)
   outer.on('checkContinue', handleContinue)
   outer.on('checkExpectation', handleExpectation)
@@ -927,6 +1039,10 @@ export function startProxy(
     head.length ? start(head) : socket.once('data', start)
   })
   outer.on('close', () => {
+    if (!settledReady) {
+      settledReady = true
+      rejectReady(new Error('proxy closed before listening'))
+    }
     inner.close()
     inner.closeAllConnections()
     agents.forEach(pool => Object.values(pool).forEach(a => a.destroy()))
