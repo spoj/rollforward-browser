@@ -303,25 +303,16 @@ export class SecretVault {
   }
 
   ingestTrustedHeaders(headers?: Record<string, string>, viaToken?: string): void {
-    if (viaToken) this.addTrustedHeader(viaToken)
     if (headers) {
-      // Register primary credentials before cookie variants so large cookies cannot displace auth/via tokens.
-      const cookies: string[] = []
       for (const [name, val] of Object.entries(headers)) {
         if (typeof val !== 'string') continue
+        this.addTrustedHeader(val)
         const lower = name.toLowerCase()
-        if (lower === 'cookie') {
-          cookies.push(val)
-          continue
-        }
-        this.addTrustedHeader(val)
         if (lower === 'authorization') forEachAuthValue(val, v => this.addTrustedHeader(v))
-      }
-      for (const val of cookies) {
-        this.addTrustedHeader(val)
-        forEachCookieValue(val, v => this.addTrustedHeader(v), true, true)
+        else if (lower === 'cookie') forEachCookieValue(val, v => this.addTrustedHeader(v), true, true)
       }
     }
+    if (viaToken) this.addTrustedHeader(viaToken)
   }
 
   ingestRequestHeaders(headers: http.IncomingHttpHeaders): void {
@@ -450,6 +441,16 @@ export class SecretVault {
     if (!input || this.empty) return { text: input, count: 0 }
     this.compile()
     if (!this.matchers.length && !this.literalFallbacks.length) return { text: input, count: 0 }
+    if (this.matchers.length === 1 && !this.literalFallbacks.length) {
+      const re = this.matchers[0]
+      re.lastIndex = 0
+      let count = 0
+      const text = input.replace(re, () => {
+        count++
+        return '[REDACTED:vault]'
+      })
+      return { text, count }
+    }
     const spans: Array<[number, number]> = []
     for (const re of this.matchers) {
       re.lastIndex = 0
@@ -460,8 +461,6 @@ export class SecretVault {
           continue
         }
         spans.push([m.index, m.index + m[0].length])
-        // Advance by 1 so overlapping secrets in the same bucket also emit spans before merging.
-        re.lastIndex = m.index + 1
       }
     }
     for (const lit of this.literalFallbacks) {

@@ -784,7 +784,6 @@ function hasE1UnitShape(unit: Record<string, unknown>): boolean {
   let hasDataServiceType = false
   let hasE1Marker = false
   for (const c of containers) {
-    if (typeof c.formServiceAction === 'string') return true
     if (hasOwnDefined(c, 'formName') && c.formName !== null) hasFormName = true
     if (typeof c.targetName === 'string') hasTargetName = true
     if (typeof c.dataServiceType === 'string') hasDataServiceType = true
@@ -809,7 +808,7 @@ export function isE1BodyShape(obj: Record<string, unknown>): boolean {
       obj.formRequests.some(
         item =>
           isPlainRecord(item) &&
-          (hasE1UnitShape(item) || typeof item.formName === 'string' || hasOwnDefined(item, 'formActions') || hasOwnDefined(item, 'formServiceAction')),
+          (hasE1UnitShape(item) || hasOwnDefined(item, 'formActions') || hasOwnDefined(item, 'formServiceAction')),
       )
     ) {
       return true
@@ -975,9 +974,19 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
 
   const primaryForm = [...new Set(allFormNames)][0]
   const sortedMutatingForms = [...mutatingForms].sort()
-  const mutatingFormsTruncated = sortedMutatingForms.length > 64
-  const emittedMutatingForms = mutatingFormsTruncated ? sortedMutatingForms.slice(0, 64) : sortedMutatingForms
-  if (mutatingFormsTruncated) unattributedMutation = true
+  const MAX_MUTATING_FORMS_BYTES = 2048
+  const emittedMutatingForms: string[] = []
+  let mutatingFormsBytes = 2 // []
+  let mutatingFormsTruncated = false
+  for (const form of sortedMutatingForms) {
+    const added = Buffer.byteLength(JSON.stringify(form)) + (emittedMutatingForms.length ? 1 : 0)
+    if (emittedMutatingForms.length > 0 && mutatingFormsBytes + added > MAX_MUTATING_FORMS_BYTES) {
+      mutatingFormsTruncated = true
+      break
+    }
+    emittedMutatingForms.push(form)
+    mutatingFormsBytes += added
+  }
   const mutatingScalar = scalarActionValues.find(s => E1_MUTATING_SCALAR_ACTIONS.has(s.toUpperCase()))
   const actIdent = validateStructuralIdent(mutatingScalar ?? scalarActionValues[0], E1_ACTION_RE)
   const details: Record<string, unknown> = {
@@ -1485,7 +1494,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         !input.isLive &&
         obj &&
         !decodedLowerPath.includes('/graphql') &&
-        typeof obj.query !== 'string' &&
+        !(isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions) &&
         isE1BodyShape(obj))
     ) {
       const isJderestPath = decodedLowerPath.includes('/jderest/')
@@ -1493,7 +1502,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
       const rawEndpoint = m ? m[1].toLowerCase() : 'ais'
       const endpoint = isJderestPath && E1_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : 'ais'
 
-      actions.push(inspectE1Payload({
+      const e1Act = inspectE1Payload({
         endpoint,
         effectiveMethod: input.effectiveMethod,
         sanitizedPath: input.sanitizedPath,
@@ -1503,8 +1512,9 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         parsedJson,
         structuredJsonParseFailed,
         makeTargetDigest: resourceId => makeTargetDigest(resourceId),
-      }))
-      extractStatus = fullyIntact ? 'complete' : 'partial'
+      })
+      actions.push(e1Act)
+      extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
     } else if (isService) {
       actions.push({
         family: 'service',
