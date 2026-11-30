@@ -153,11 +153,30 @@ test('A2-01, A2-06, A2-09, A2-10: state validation, soft/hard drain window, 16Mi
   assert.equal(openedLarge.status, 201, 'POST /sessions must accept >2 MiB body (up to 16 MiB)')
   const { id } = openedLarge.body
 
-  const hostsOver2MiB = await api('PUT', `/sessions/${id}/hosts`, JSON.stringify({ hosts: ['a.example'], pad: over2MiB }))
-  assert.equal(hostsOver2MiB.status, 413, 'PUT /hosts must remain capped at 2 MiB')
+  const sendOversized = (method: string, p: string, payload: string) => new Promise<number>((resolve, reject) => {
+    const buf = Buffer.from(payload)
+    const req = http.request({
+      host: '127.0.0.1',
+      port: srvPort,
+      method,
+      path: p,
+      headers: { ...auth, 'content-type': 'application/json', 'content-length': String(buf.length) },
+    }, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode!))
+    })
+    req.on('error', err => {
+      // Server sends 413 + Connection: close immediately on oversized Content-Length before body finishes writing.
+      if ((err as NodeJS.ErrnoException).code === 'EPIPE' || (err as NodeJS.ErrnoException).code === 'ECONNRESET') return
+      reject(err)
+    })
+    req.end(buf)
+  })
+
+  assert.equal(await sendOversized('PUT', `/sessions/${id}/hosts`, JSON.stringify({ hosts: ['a.example'], pad: over2MiB })), 413, 'PUT /hosts must remain capped at 2 MiB')
 
   const over16MiB = JSON.stringify({ site: { hosts: [] }, pad: 'x'.repeat(16 * 1024 * 1024 + 1024) })
-  assert.equal((await api('POST', '/sessions', over16MiB)).status, 413, 'POST /sessions must reject >16 MiB with 413')
+  assert.equal(await sendOversized('POST', '/sessions', over16MiB), 413, 'POST /sessions must reject >16 MiB with 413')
 
   // A2-10: Atomic file uploads preserve existing file on chunked 413 and client abort
   assert.equal((await api('PUT', `/sessions/${id}/files/tmp/atomic.txt`, 'ORIGINAL-DATA')).status, 204)
