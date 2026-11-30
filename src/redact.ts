@@ -33,7 +33,13 @@ const TRUSTED_HEADER_BUDGET = 16_384
 const TRUSTED_DRIVE_BUDGET = 16_384
 const LRU_MAX_ENTRIES = 512
 const LRU_MAX_BYTES = 65_536
+const MAX_LRU_TOKEN_BYTES = 8_192
 const MIN_TRUSTED_LEN = 6
+// V8 Irregexp throws SyntaxError("Regular expression too large") when a single literal atom
+// reaches ~32,767 code units or a compiled alternation overflows bytecode limits. Keep chunks
+// well below those limits and fall back to exact literal matching for oversized variants.
+const MAX_REGEX_ATOM_CHARS = 8_192
+const MAX_REGEX_CHUNK_CHARS = 32_768
 
 const AUTH_HOST_RE = /^(?:login|signin|sso|auth|idp|sts|adfs|oauth|accounts)\.|(?:^|\.)(?:okta|oktapreview|auth0|onelogin|pingidentity|duosecurity|login\.microsoftonline|login\.live)\.com$/i
 const AUTH_PATH_RE = /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|logout|auth|authenticate|authentication|oauth|oauth2|oidc|saml|saml2|sso|adfs|token|tokenrequest|authorize|callback|mfa|2fa|otp|totp|webauthn|passkey|password|passwd|reset-password|forgot-password|change-password|j_security_check|kmsi)(?:\/|$)/i
@@ -104,7 +110,8 @@ export class SecretVault {
   private lru = new Map<string, number>()
   private lruBytes = 0
   private dirty = false
-  private regex: RegExp | null = null
+  private matchers: RegExp[] = []
+  private literalFallbacks: string[] = []
 
   get empty(): boolean {
     return this.trustedHeaders.size === 0 && this.trustedDrive.size === 0 && this.lru.size === 0
@@ -144,7 +151,7 @@ export class SecretVault {
     if (!isTokenShaped(value)) return false
     if (this.trustedHeaders.has(value) || this.trustedDrive.has(value)) return true
     const bytes = Buffer.byteLength(value)
-    if (bytes > LRU_MAX_BYTES) return false
+    if (bytes > MAX_LRU_TOKEN_BYTES || bytes > LRU_MAX_BYTES) return false
     if (this.lru.has(value)) {
       this.lru.delete(value)
       this.lru.set(value, bytes)
@@ -179,26 +186,30 @@ export class SecretVault {
         if (!Array.isArray(o?.localStorage)) continue
         for (const item of o.localStorage) {
           if (typeof item?.value !== 'string') continue
-          this.addToken(item.value)
           const trimmed = item.value.trim()
+          let parsedContainer = false
           if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
             try {
               const parsed = JSON.parse(trimmed)
-              let seen = 0
-              const walk = (v: unknown, depth: number) => {
-                if (depth > 4 || seen >= 64) return
-                if (typeof v === 'string') {
-                  seen++
-                  this.addToken(v)
-                } else if (Array.isArray(v)) {
-                  for (const el of v) walk(el, depth + 1)
-                } else if (v && typeof v === 'object') {
-                  for (const val of Object.values(v)) walk(val, depth + 1)
+              if (parsed && typeof parsed === 'object') {
+                parsedContainer = true
+                let seen = 0
+                const walk = (v: unknown, depth: number) => {
+                  if (depth > 4 || seen >= 64) return
+                  if (typeof v === 'string') {
+                    seen++
+                    this.addToken(v)
+                  } else if (Array.isArray(v)) {
+                    for (const el of v) walk(el, depth + 1)
+                  } else if (v && typeof v === 'object') {
+                    for (const val of Object.values(v)) walk(val, depth + 1)
+                  }
                 }
+                walk(parsed, 0)
               }
-              walk(parsed, 0)
             } catch {}
           }
+          if (!parsedContainer) this.addToken(item.value)
         }
       }
     }
@@ -250,9 +261,32 @@ export class SecretVault {
     return new DriveInputBuffer(this)
   }
 
-  private compile(): RegExp | null {
-    if (!this.dirty) return this.regex
+  private compileChunk(items: Array<{ raw: string; esc: string }>): void {
+    if (!items.length) return
+    try {
+      const re = new RegExp(items.map(i => i.esc).join('|'), 'g')
+      // Force V8 Irregexp compilation for both Latin-1 and UTF-16 subjects eagerly.
+      re.test('')
+      re.lastIndex = 0
+      re.test('\u2603')
+      re.lastIndex = 0
+      this.matchers.push(re)
+    } catch {
+      if (items.length === 1) {
+        this.literalFallbacks.push(items[0].raw)
+        return
+      }
+      const mid = items.length >> 1
+      this.compileChunk(items.slice(0, mid))
+      this.compileChunk(items.slice(mid))
+    }
+  }
+
+  private compile(): void {
+    if (!this.dirty) return
     this.dirty = false
+    this.matchers = []
+    this.literalFallbacks = []
     const variants = new Set<string>()
     const addVariants = (secret: string) => {
       variants.add(secret)
@@ -272,26 +306,90 @@ export class SecretVault {
     for (const s of this.trustedHeaders) addVariants(s)
     for (const s of this.trustedDrive) addVariants(s)
     for (const s of this.lru.keys()) addVariants(s)
-    if (!variants.size) {
-      this.regex = null
-      return null
-    }
+    if (!variants.size) return
+
     const sorted = [...variants].sort((a, b) => b.length - a.length)
-    this.regex = new RegExp(sorted.map(escapeRe).join('|'), 'g')
-    return this.regex
+    let chunk: Array<{ raw: string; esc: string }> = []
+    let chunkChars = 0
+    for (const raw of sorted) {
+      if (!raw) continue
+      if (raw.length > MAX_REGEX_ATOM_CHARS) {
+        this.literalFallbacks.push(raw)
+        continue
+      }
+      const esc = escapeRe(raw)
+      if (esc.length > MAX_REGEX_ATOM_CHARS) {
+        this.literalFallbacks.push(raw)
+        continue
+      }
+      const added = chunk.length ? esc.length + 1 : esc.length
+      if (chunk.length && chunkChars + added > MAX_REGEX_CHUNK_CHARS) {
+        this.compileChunk(chunk)
+        chunk = []
+        chunkChars = 0
+      }
+      chunk.push({ raw, esc })
+      chunkChars += chunk.length === 1 ? esc.length : esc.length + 1
+    }
+    if (chunk.length) this.compileChunk(chunk)
   }
 
   scrub(input: string): { text: string; count: number } {
     if (!input || this.empty) return { text: input, count: 0 }
-    const re = this.compile()
-    if (!re) return { text: input, count: 0 }
-    re.lastIndex = 0
+    this.compile()
+    if (!this.matchers.length && !this.literalFallbacks.length) return { text: input, count: 0 }
+    if (this.matchers.length === 1 && !this.literalFallbacks.length) {
+      const re = this.matchers[0]
+      re.lastIndex = 0
+      let count = 0
+      const text = input.replace(re, () => {
+        count++
+        return '[REDACTED:vault]'
+      })
+      return { text, count }
+    }
+    const spans: Array<[number, number]> = []
+    for (const re of this.matchers) {
+      re.lastIndex = 0
+      let m: RegExpExecArray | null
+      while ((m = re.exec(input)) !== null) {
+        if (!m[0].length) {
+          re.lastIndex++
+          continue
+        }
+        spans.push([m.index, m.index + m[0].length])
+      }
+    }
+    for (const lit of this.literalFallbacks) {
+      if (!lit || lit.length > input.length) continue
+      let pos = 0
+      while ((pos = input.indexOf(lit, pos)) !== -1) {
+        spans.push([pos, pos + lit.length])
+        pos += lit.length
+      }
+    }
+    if (!spans.length) return { text: input, count: 0 }
+    spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+    let out = ''
+    let cursor = 0
     let count = 0
-    const text = input.replace(re, () => {
-      count++
-      return '[REDACTED:vault]'
-    })
-    return { text, count }
+    let curStart = spans[0][0]
+    let curEnd = spans[0][1]
+    for (let i = 1; i < spans.length; i++) {
+      const [s, e] = spans[i]
+      if (s < curEnd) {
+        if (e > curEnd) curEnd = e
+      } else {
+        out += input.slice(cursor, curStart) + '[REDACTED:vault]'
+        count++
+        cursor = curEnd
+        curStart = s
+        curEnd = e
+      }
+    }
+    out += input.slice(cursor, curStart) + '[REDACTED:vault]' + input.slice(curEnd)
+    count++
+    return { text: out, count }
   }
 
   clear(): void {
@@ -302,7 +400,8 @@ export class SecretVault {
     this.lru.clear()
     this.lruBytes = 0
     this.dirty = false
-    this.regex = null
+    this.matchers = []
+    this.literalFallbacks = []
   }
 }
 

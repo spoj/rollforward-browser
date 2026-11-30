@@ -166,3 +166,58 @@ test('table-driven no-secret-in-output: secrets never survive URL sanitization o
   assert.ok(Buffer.byteLength(trunc, 'utf8') <= 2048)
   assert.ok(!trunc.includes('%…') && !trunc.includes('…20'))
 })
+
+test('SecretVault handles oversized localStorage JSON blobs and large trusted secrets without RegExp too large', () => {
+  const vault = new SecretVault()
+  const realCookie = 'Sid_ProdAuthCookie_AbCdEf0123456789XyZ'
+  const telemetry = Array.from({ length: 120 }, (_, i) => ({
+    id: `179585441${i}-8irh0hfar`,
+    timestamp: 1795854411071 + i,
+    whiteScreenDetail: {
+      url: 'https://lifung.huilianyi.com/main/financial-management/finance-audit/:tab',
+      networkInfo: '{"effectiveType":"4g","downlink":10,"rtt":0}',
+      timingDetail: { ttfb: 280 + i, domReadyTime: 443 + i, protocol: 'http/1.1' },
+    },
+    deviceId: '17cbb8c833636e6f1b0a7024ef56b11f',
+    sessionId: `1795854411021-rxoxzj4atlebmv9s1ho${i}`,
+  }))
+  const blob = JSON.stringify(telemetry)
+  assert.ok(Buffer.byteLength(blob) > 40_000)
+
+  vault.ingestStorageState({
+    cookies: [{ value: realCookie }],
+    origins: [{ localStorage: [{ name: 'whiteScreen', value: blob }] }],
+  })
+
+  // Must not throw on Latin-1 or UTF-16 subjects, must preserve real cookies, and must still scrub leaf tokens.
+  assert.equal(vault.scrub(`cookie=${realCookie} 中文`).text, 'cookie=[REDACTED:vault] 中文')
+  assert.equal(vault.scrub('sid=1795854411021-rxoxzj4atlebmv9s1ho0').text, 'sid=[REDACTED:vault]')
+
+  // A ~14 KB trusted header with special chars percent-encodes past V8's 32,767-char RegExp atom limit.
+  const hugeTrusted = '{"k":"' + '@#$%^&+={}[]:;,"'.repeat(850) + '"}'
+  assert.ok(Buffer.byteLength(hugeTrusted) < 16_384)
+  assert.ok(encodeURIComponent(hugeTrusted).length > 32_767)
+  assert.equal(vault.addTrustedHeader(hugeTrusted), true)
+  assert.equal(vault.scrub(`raw=${hugeTrusted}`).text, 'raw=[REDACTED:vault]')
+  assert.equal(vault.scrub(`enc=${encodeURIComponent(hugeTrusted)}`).text, 'enc=[REDACTED:vault]')
+
+  // Multi-chunk vault: trusted secret matching placeholder text must not cause re-scrubbing,
+  // and secrets across chunks and literalFallbacks (adjacent and overlapping) must all be redacted in one pass.
+  const multi = new SecretVault()
+  const crossChunkLong = 'LongPrefix_' + 'Z9!y8@x7#'.repeat(1000) + '_OverlapTail'
+  assert.ok(crossChunkLong.length > 8_192)
+  assert.equal(multi.addTrustedDrive('REDACTED'), true)
+  assert.equal(multi.addTrustedDrive('AlphaSecret12345'), true)
+  assert.equal(multi.addTrustedDrive('_OverlapTailAndMore99'), true)
+  assert.equal(multi.addTrustedHeader(crossChunkLong), true)
+  for (let i = 0; i < 80; i++) {
+    multi.addToken(`Tok${i}_` + Buffer.from(`multi-chunk-entropy-payload-${i}-!@#$%^&*()_+-=`).toString('base64') + 'A1!b2@c3#'.repeat(12))
+  }
+  const res = multi.scrub(`a=${crossChunkLong}AndMore99 b=AlphaSecret12345AlphaSecret12345 c=REDACTED`)
+  assert.equal(res.text, 'a=[REDACTED:vault] b=[REDACTED:vault][REDACTED:vault] c=[REDACTED:vault]')
+  assert.equal(res.count, 4)
+
+  multi.clear()
+  assert.equal(multi.scrub('AlphaSecret12345').text, 'AlphaSecret12345')
+  assert.equal(multi.scrub(crossChunkLong).text, crossChunkLong)
+})
