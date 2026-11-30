@@ -221,3 +221,36 @@ test('SecretVault handles oversized localStorage JSON blobs and large trusted se
   assert.equal(multi.scrub('AlphaSecret12345').text, 'AlphaSecret12345')
   assert.equal(multi.scrub(crossChunkLong).text, crossChunkLong)
 })
+
+test('SecretVault bucketed LRU preserves eviction/refresh semantics and avoids O(N) recompile on rotating tokens (B-13)', () => {
+  const vault = new SecretVault()
+  assert.equal(vault.addTrustedHeader('TrustedStaticHdr!9988'), true)
+  const mk = (i: number) => `Tok${String(i).padStart(4, '0')}_` + Buffer.from(`rotating-entropy-token-${i}-!@#$%^&*()_+-=`).toString('base64')
+
+  for (let i = 0; i < 512; i++) assert.equal(vault.addToken(mk(i)), true)
+  // Refresh token 0 so it moves to the tail and survives the next 50 evictions (which evict 1..50).
+  assert.equal(vault.addToken(mk(0)), true)
+  assert.equal(vault.scrub(`warm=${mk(511)}`).count, 1)
+
+  const t0 = performance.now()
+  for (let i = 512; i < 562; i++) {
+    const tok = mk(i)
+    assert.equal(vault.addToken(tok), true)
+    const res = vault.scrub(`new=${tok} hdr=TrustedStaticHdr!9988`)
+    assert.equal(res.text, 'new=[REDACTED:vault] hdr=[REDACTED:vault]')
+    assert.equal(res.count, 2)
+  }
+  const elapsedMs = performance.now() - t0
+  assert.ok(elapsedMs < 100, `50 rotating token additions + scrubs took ${elapsedMs.toFixed(1)}ms (expected <100ms)`)
+
+  // Refreshed token 0 survived; tokens 1..50 were strictly evicted; token 51 survived.
+  assert.equal(vault.scrub(`t0=${mk(0)}`).text, 't0=[REDACTED:vault]')
+  assert.equal(vault.scrub(`t1=${mk(1)}`).text, `t1=${mk(1)}`)
+  assert.equal(vault.scrub(`t50=${mk(50)}`).text, `t50=${mk(50)}`)
+  assert.equal(vault.scrub(`t51=${mk(51)}`).text, 't51=[REDACTED:vault]')
+
+  // Promoting an existing LRU token to trusted removes it from LRU without breaking scrubbing.
+  assert.equal(vault.addTrustedDrive(mk(51)), true)
+  for (let i = 562; i < 1100; i++) vault.addToken(mk(i))
+  assert.equal(vault.scrub(`promoted=${mk(51)}`).text, 'promoted=[REDACTED:vault]')
+})

@@ -194,3 +194,50 @@ test('nav URL sanitization and method/entry bounds prevent secret leaks and memo
   assert.ok(Object.keys(summary.methodCounts).length <= 257)
   assert.equal(summary.methodCounts._unparsed, 1)
 })
+
+test('CdpSessionTap buckets secret/data-like method names (B-36) and propagates rawTotalBytes + outer ambiguous through Target.sendMessageToTarget (B-37)', () => {
+  const tap = new CdpSessionTap({ isLive: () => false, coalesceMs: 10 })
+  const conn = tap.attachConnection()
+
+  // B-36: pattern secret and high-entropy data-like method names must never appear in methodCounts
+  const pat = 'ghp_1234567890abcdefghij123456'
+  const highEnt = 'aB3dE9fG2hJ5kL8mN1pQ4rS7'
+  conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: pat }))))
+  conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 2, method: highEnt }))))
+
+  // B-37: large Runtime.callFunctionOn (small functionDeclaration, >16 KiB arguments) wrapped in Target.sendMessageToTarget
+  const largeInner = JSON.stringify({
+    id: 3,
+    method: 'Runtime.callFunctionOn',
+    params: { functionDeclaration: '() => 1', arguments: [{ value: 'A'.repeat(20_000) }] },
+  })
+  conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({
+    id: 4,
+    method: 'Target.sendMessageToTarget',
+    params: { sessionId: 'deadbeef01', message: largeInner },
+  }))))
+
+  // B-37: duplicate key on outer Target.sendMessageToTarget must propagate ambiguous + high severity to inner command
+  const smallInner = JSON.stringify({ id: 5, method: 'Page.reload' })
+  const dupOuter = `{"id":6,"id":7,"method":"Target.sendMessageToTarget","params":{"sessionId":"deadbeef02","message":${JSON.stringify(smallInner)}}}`
+  conn.feed(encodeWsFrame(Buffer.from(dupOuter)))
+
+  tap.seal()
+
+  const summary = tap.entries.find(e => e.rec === '_tap.summary') as any
+  assert.equal(summary.methodCounts[pat], undefined)
+  assert.equal(summary.methodCounts[highEnt], undefined)
+  assert.ok((summary.methodCounts._unknown_other ?? 0) >= 2)
+  assert.ok(!JSON.stringify(tap.entries).includes(pat))
+  assert.ok(!JSON.stringify(tap.entries).includes(highEnt))
+
+  const entries = tap.entries.filter((e): e is CdpEntry => e.rec !== '_tap.summary')
+  const bigCall = entries.find(e => e.method === 'Runtime.callFunctionOn' && e.cdpSession === 'deadbeef01')
+  assert.ok(bigCall, 'expected wrapped Runtime.callFunctionOn entry')
+  assert.equal(bigCall.severity, 'high', 'large wrapped callFunctionOn must escalate to high severity')
+
+  const dupReload = entries.find(e => e.method === 'Page.reload' && e.cdpSession === 'deadbeef02')
+  assert.ok(dupReload, 'expected wrapped Page.reload entry')
+  assert.equal(dupReload.ambiguous, true, 'outer duplicate-key ambiguity must propagate to inner command')
+  assert.equal(dupReload.severity, 'high', 'outer ambiguity must escalate inner command to high severity')
+})

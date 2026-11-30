@@ -258,15 +258,122 @@ test('sync decompressPrefix decodes gzip/deflate/br within 64 KiB and omits over
   assert.equal(over.ok, false)
   assert.equal(over.reason, 'encoded')
 
-  // Corrupt or unsupported encoding fails closed with reason: 'encoded'
+  // Corrupt, unsupported, or prototype-chain encodings fail closed with reason: 'encoded' (B-35)
   assert.equal(decompressPrefix(Buffer.from('not-gzip'), 'gzip', true).reason, 'encoded')
   assert.equal(decompressPrefix(small, 'zstd', true).reason, 'encoded')
+  for (const protoEnc of ['constructor', 'toString', '__proto__', 'valueOf']) {
+    const protoRes = decompressPrefix(small, protoEnc, true)
+    assert.equal(protoRes.ok, false, protoEnc)
+    assert.equal(protoRes.decode, 'error', protoEnc)
+    assert.equal(protoRes.reason, 'encoded', protoEnc)
+  }
 
   // Truncated complete gzip trailer fails strict EOF
   const gz = zlib.gzipSync(small)
   assert.equal(decompressPrefix(gz.subarray(0, gz.length - 4), 'gzip', true).ok, false)
 
-  // normalizeContentType allows standard MIME types and maps others to 'other'
+  // normalizeContentType delegates to hardened shared implementation (B-18)
   assert.equal(normalizeContentType('application/json; charset=utf-8'), 'application/json')
-  assert.equal(normalizeContentType('x-custom/secret-subtype'), 'other')
+  assert.equal(normalizeContentType('x-custom/secret-subtype'), 'application/octet-stream')
+  assert.equal(normalizeContentType('application/sk-proj1234567890abcdefghijklmnop'), 'application/<redacted>')
+  assert.equal(normalizeContentType('application/ghp_1234567890abcdefghij123456'), 'application/<redacted>')
+})
+
+test('extractSemantic handles malformed /graphql batch elements without extractor-error (B-39)', () => {
+  for (const body of ['[null]', '[123]', '[{"query":"query Q { ok }"}, null, ["nested"]]']) {
+    const res = extractSemantic({
+      url: new URL('https://app.example/graphql'),
+      sanitizedPath: '/graphql',
+      method: 'POST',
+      effectiveMethod: 'POST',
+      kind: 'http',
+      rawHeaders: {},
+      reqType: 'application/json',
+      decodedBuf: Buffer.from(body),
+      bodyComplete: true,
+      transport: 'complete',
+      isWrite: true,
+      isAuth: false,
+      isLive: false,
+    })
+    assert.equal(res.graphqlOp, 'mixed', body)
+    assert.equal(res.decodeComplete, true, body)
+    assert.ok(!res.completeness.reasons?.includes('extractor-error'), `unexpected extractor-error for ${body}`)
+    assert.ok(res.actions.some(a => a.family === 'graphql' && a.op === 'graphql:mixed'), body)
+  }
+})
+
+test('browser E1 body-shape classifier aggregates nested formActions past empty root [], handles whitespace-padded commands (B-05)', () => {
+  const shadowed = extractSemantic({
+    url: new URL('https://e1.example/custom/ais'),
+    sanitizedPath: '/custom/ais',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({
+      formName: 'P0411_W0411A',
+      formServiceAction: 'R',
+      formActions: [],
+      formRequest: {
+        actionRequest: {
+          formActions: [{ command: ' DoAction ', controlID: '12' }],
+        },
+      },
+    })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(shadowed.actions.length, 1)
+  assert.equal(shadowed.actions[0].family, 'e1-ais')
+  assert.equal(shadowed.actions[0].details?.hasMutatingFormAction, true)
+  assert.equal(shadowed.actions[0].details?.malformedE1Action, true)
+  assert.deepEqual(shadowed.actions[0].details?.mutatingForms, ['P0411_W0411A'])
+  assert.deepEqual(shadowed.actions[0].details?.formActions, [{ command: 'DoAction', controlID: '12' }])
+})
+
+test('SOAPAction evaluates secrets before truncation (B-16) and isAuth omits bodyShape/body extraction (B-17)', () => {
+  const longJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldFVzZXIiLCJhZG1pbiI6dHJ1ZSwiaWF0IjoxNTE2MjM5MDIyfQ.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+  assert.ok(longJwt.length > 128)
+  const soapRes = extractSemantic({
+    url: new URL('https://bssv.example/VoucherManager'),
+    sanitizedPath: '/VoucherManager',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    hdr: { soapaction: `"${longJwt}"` },
+    rawHeaders: {},
+    reqType: 'text/xml',
+    decodedBuf: Buffer.from('<soap:Envelope><soap:Body><ReadVoucher/></soap:Body></soap:Envelope>'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(soapRes.actions[0].details?.soapAction, undefined)
+  assert.ok(!JSON.stringify(soapRes).includes('eyJhbGci'))
+
+  const authRes = extractSemantic({
+    url: new URL('https://app.example/login'),
+    sanitizedPath: '/login',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/x-www-form-urlencoded',
+    decodedBuf: Buffer.from('MyRawSecretPass!2026&user=alice'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: true,
+    isLive: false,
+  })
+  assert.equal(authRes.bodyShape, undefined)
+  assert.equal(authRes.reqOmitted, 'auth-url')
+  assert.ok(!JSON.stringify(authRes).includes('MyRawSecretPass'))
 })

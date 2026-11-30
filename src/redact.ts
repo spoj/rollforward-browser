@@ -33,6 +33,8 @@ const TRUSTED_HEADER_BUDGET = 16_384
 const TRUSTED_DRIVE_BUDGET = 16_384
 const LRU_MAX_ENTRIES = 512
 const LRU_MAX_BYTES = 65_536
+const LRU_BUCKET_MAX = 8
+const LRU_BUCKET_MAX_BYTES = 2_048
 const MAX_LRU_TOKEN_BYTES = 8_192
 const MIN_TRUSTED_LEN = 6
 // V8 Irregexp throws SyntaxError("Regular expression too large") when a single literal atom
@@ -40,6 +42,19 @@ const MIN_TRUSTED_LEN = 6
 // well below those limits and fall back to exact literal matching for oversized variants.
 const MAX_REGEX_ATOM_CHARS = 8_192
 const MAX_REGEX_CHUNK_CHARS = 32_768
+
+type CompiledPool = {
+  matchers: RegExp[]
+  literalFallbacks: string[]
+}
+
+type LruBucket = {
+  tokens: Map<string, number>
+  bytes: number
+  dirty: boolean
+  matchers: RegExp[]
+  literalFallbacks: string[]
+}
 
 const AUTH_HOST_RE = /^(?:login|signin|sso|auth|idp|sts|adfs|oauth|accounts)\.|(?:^|\.)(?:okta|oktapreview|auth0|onelogin|pingidentity|duosecurity|login\.microsoftonline|login\.live)\.com$/i
 const AUTH_PATH_RE = /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|logout|auth|authenticate|authentication|oauth|oauth2|oidc|saml|saml2|sso|adfs|token|tokenrequest|authorize|callback|mfa|2fa|otp|totp|webauthn|passkey|password|passwd|reset-password|forgot-password|change-password|j_security_check|kmsi)(?:\/|$)/i
@@ -107,14 +122,50 @@ export class SecretVault {
   private trustedHeaderBytes = 0
   private trustedDrive = new Set<string>()
   private trustedDriveBytes = 0
-  private lru = new Map<string, number>()
+  private trustedDirty = false
+  private trustedMatchers: RegExp[] = []
+  private trustedLiteralFallbacks: string[] = []
+  private lruIndex = new Map<string, LruBucket>()
+  private lruBuckets: LruBucket[] = []
   private lruBytes = 0
-  private dirty = false
+  private flatDirty = false
   private matchers: RegExp[] = []
   private literalFallbacks: string[] = []
 
   get empty(): boolean {
-    return this.trustedHeaders.size === 0 && this.trustedDrive.size === 0 && this.lru.size === 0
+    return this.trustedHeaders.size === 0 && this.trustedDrive.size === 0 && this.lruIndex.size === 0
+  }
+
+  private removeFromLru(value: string): number {
+    const bucket = this.lruIndex.get(value)
+    if (!bucket) return 0
+    const bytes = bucket.tokens.get(value)!
+    bucket.tokens.delete(value)
+    bucket.bytes -= bytes
+    this.lruIndex.delete(value)
+    this.lruBytes -= bytes
+    if (bucket.tokens.size === 0) {
+      const idx = this.lruBuckets.indexOf(bucket)
+      if (idx >= 0) this.lruBuckets.splice(idx, 1)
+    } else {
+      bucket.dirty = true
+    }
+    this.flatDirty = true
+    return bytes
+  }
+
+  private appendToLruTail(value: string, bytes: number): void {
+    let tail = this.lruBuckets[this.lruBuckets.length - 1]
+    if (!tail || tail.tokens.size >= LRU_BUCKET_MAX || (tail.tokens.size > 0 && tail.bytes + bytes > LRU_BUCKET_MAX_BYTES)) {
+      tail = { tokens: new Map(), bytes: 0, dirty: true, matchers: [], literalFallbacks: [] }
+      this.lruBuckets.push(tail)
+    }
+    tail.tokens.set(value, bytes)
+    tail.bytes += bytes
+    tail.dirty = true
+    this.lruIndex.set(value, tail)
+    this.lruBytes += bytes
+    this.flatDirty = true
   }
 
   addTrustedHeader(value: string): boolean {
@@ -124,11 +175,9 @@ export class SecretVault {
     if (this.trustedHeaderBytes + bytes > TRUSTED_HEADER_BUDGET) return false
     this.trustedHeaders.add(value)
     this.trustedHeaderBytes += bytes
-    if (this.lru.has(value)) {
-      this.lruBytes -= this.lru.get(value)!
-      this.lru.delete(value)
-    }
-    this.dirty = true
+    if (this.lruIndex.has(value)) this.removeFromLru(value)
+    this.trustedDirty = true
+    this.flatDirty = true
     return true
   }
 
@@ -139,11 +188,9 @@ export class SecretVault {
     if (this.trustedDriveBytes + bytes > TRUSTED_DRIVE_BUDGET) return false
     this.trustedDrive.add(value)
     this.trustedDriveBytes += bytes
-    if (this.lru.has(value)) {
-      this.lruBytes -= this.lru.get(value)!
-      this.lru.delete(value)
-    }
-    this.dirty = true
+    if (this.lruIndex.has(value)) this.removeFromLru(value)
+    this.trustedDirty = true
+    this.flatDirty = true
     return true
   }
 
@@ -152,20 +199,29 @@ export class SecretVault {
     if (this.trustedHeaders.has(value) || this.trustedDrive.has(value)) return true
     const bytes = Buffer.byteLength(value)
     if (bytes > MAX_LRU_TOKEN_BYTES || bytes > LRU_MAX_BYTES) return false
-    if (this.lru.has(value)) {
-      this.lru.delete(value)
-      this.lru.set(value, bytes)
+    const existing = this.lruIndex.get(value)
+    if (existing) {
+      const tail = this.lruBuckets[this.lruBuckets.length - 1]
+      if (existing === tail) {
+        existing.tokens.delete(value)
+        existing.tokens.set(value, bytes)
+        return true
+      }
+      this.removeFromLru(value)
+      this.appendToLruTail(value, bytes)
       return true
     }
-    while (this.lru.size >= LRU_MAX_ENTRIES || this.lruBytes + bytes > LRU_MAX_BYTES) {
-      const oldest = this.lru.keys().next().value
-      if (oldest === undefined) break
-      this.lruBytes -= this.lru.get(oldest)!
-      this.lru.delete(oldest)
+    while (this.lruIndex.size >= LRU_MAX_ENTRIES || this.lruBytes + bytes > LRU_MAX_BYTES) {
+      const head = this.lruBuckets[0]
+      if (!head) break
+      const oldest = head.tokens.keys().next().value
+      if (oldest === undefined) {
+        this.lruBuckets.shift()
+        continue
+      }
+      this.removeFromLru(oldest)
     }
-    this.lru.set(value, bytes)
-    this.lruBytes += bytes
-    this.dirty = true
+    this.appendToLruTail(value, bytes)
     return true
   }
 
@@ -261,7 +317,7 @@ export class SecretVault {
     return new DriveInputBuffer(this)
   }
 
-  private compileChunk(items: Array<{ raw: string; esc: string }>): void {
+  private compileChunk(items: Array<{ raw: string; esc: string }>, out: CompiledPool): void {
     if (!items.length) return
     try {
       const re = new RegExp(items.map(i => i.esc).join('|'), 'g')
@@ -270,25 +326,22 @@ export class SecretVault {
       re.lastIndex = 0
       re.test('\u2603')
       re.lastIndex = 0
-      this.matchers.push(re)
+      out.matchers.push(re)
     } catch {
       if (items.length === 1) {
-        this.literalFallbacks.push(items[0].raw)
+        out.literalFallbacks.push(items[0].raw)
         return
       }
       const mid = items.length >> 1
-      this.compileChunk(items.slice(0, mid))
-      this.compileChunk(items.slice(mid))
+      this.compileChunk(items.slice(0, mid), out)
+      this.compileChunk(items.slice(mid), out)
     }
   }
 
-  private compile(): void {
-    if (!this.dirty) return
-    this.dirty = false
-    this.matchers = []
-    this.literalFallbacks = []
+  private compileSecrets(secrets: Iterable<string>): CompiledPool {
+    const out: CompiledPool = { matchers: [], literalFallbacks: [] }
     const variants = new Set<string>()
-    const addVariants = (secret: string) => {
+    for (const secret of secrets) {
       variants.add(secret)
       const lower = secret.length >= 8 ? secret.toLowerCase() : secret
       if (lower !== secret) variants.add(lower)
@@ -303,10 +356,7 @@ export class SecretVault {
       const jsonEsc = JSON.stringify(secret).slice(1, -1)
       if (jsonEsc !== secret) variants.add(jsonEsc)
     }
-    for (const s of this.trustedHeaders) addVariants(s)
-    for (const s of this.trustedDrive) addVariants(s)
-    for (const s of this.lru.keys()) addVariants(s)
-    if (!variants.size) return
+    if (!variants.size) return out
 
     const sorted = [...variants].sort((a, b) => b.length - a.length)
     let chunk: Array<{ raw: string; esc: string }> = []
@@ -314,24 +364,50 @@ export class SecretVault {
     for (const raw of sorted) {
       if (!raw) continue
       if (raw.length > MAX_REGEX_ATOM_CHARS) {
-        this.literalFallbacks.push(raw)
+        out.literalFallbacks.push(raw)
         continue
       }
       const esc = escapeRe(raw)
       if (esc.length > MAX_REGEX_ATOM_CHARS) {
-        this.literalFallbacks.push(raw)
+        out.literalFallbacks.push(raw)
         continue
       }
       const added = chunk.length ? esc.length + 1 : esc.length
       if (chunk.length && chunkChars + added > MAX_REGEX_CHUNK_CHARS) {
-        this.compileChunk(chunk)
+        this.compileChunk(chunk, out)
         chunk = []
         chunkChars = 0
       }
       chunk.push({ raw, esc })
       chunkChars += chunk.length === 1 ? esc.length : esc.length + 1
     }
-    if (chunk.length) this.compileChunk(chunk)
+    if (chunk.length) this.compileChunk(chunk, out)
+    return out
+  }
+
+  private compile(): void {
+    if (!this.flatDirty) return
+    this.flatDirty = false
+    if (this.trustedDirty) {
+      this.trustedDirty = false
+      const pool = this.compileSecrets([...this.trustedHeaders, ...this.trustedDrive])
+      this.trustedMatchers = pool.matchers
+      this.trustedLiteralFallbacks = pool.literalFallbacks
+    }
+    const matchers: RegExp[] = [...this.trustedMatchers]
+    const literalFallbacks: string[] = [...this.trustedLiteralFallbacks]
+    for (const bucket of this.lruBuckets) {
+      if (bucket.dirty) {
+        bucket.dirty = false
+        const pool = this.compileSecrets(bucket.tokens.keys())
+        bucket.matchers = pool.matchers
+        bucket.literalFallbacks = pool.literalFallbacks
+      }
+      for (const re of bucket.matchers) matchers.push(re)
+      for (const lit of bucket.literalFallbacks) literalFallbacks.push(lit)
+    }
+    this.matchers = matchers
+    this.literalFallbacks = literalFallbacks
   }
 
   scrub(input: string): { text: string; count: number } {
@@ -397,9 +473,13 @@ export class SecretVault {
     this.trustedHeaderBytes = 0
     this.trustedDrive.clear()
     this.trustedDriveBytes = 0
-    this.lru.clear()
+    this.trustedDirty = false
+    this.trustedMatchers = []
+    this.trustedLiteralFallbacks = []
+    this.lruIndex.clear()
+    this.lruBuckets = []
     this.lruBytes = 0
-    this.dirty = false
+    this.flatDirty = false
     this.matchers = []
     this.literalFallbacks = []
   }

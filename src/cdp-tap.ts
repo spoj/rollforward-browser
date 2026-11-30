@@ -314,7 +314,11 @@ export class CdpSessionTap {
   }
 
   private countMethod(rawMethod: string) {
-    const valid = SAFE_CDP_IDENT_RE.test(rawMethod) && Buffer.byteLength(rawMethod, 'utf8') <= MAX_METHOD_NAME_BYTES
+    const valid =
+      SAFE_CDP_IDENT_RE.test(rawMethod) &&
+      Buffer.byteLength(rawMethod, 'utf8') <= MAX_METHOD_NAME_BYTES &&
+      !isSensitiveValue(rawMethod) &&
+      !isDataLikeKey(rawMethod)
     const key = valid && (this.methodCounts.has(rawMethod) || this.methodCounts.size < MAX_METHOD_NAMES) ? rawMethod : '_unknown_other'
     this.methodCounts.set(key, (this.methodCounts.get(key) ?? 0) + 1)
   }
@@ -404,6 +408,7 @@ export class CdpSessionTap {
     rawTotalBytes?: number,
     forceLive = false,
     onParsed?: (method: string, params: Record<string, unknown>) => void,
+    outerAmbiguous = false,
   ) {
     if (this.sealed) return
     let parsed: any
@@ -411,7 +416,7 @@ export class CdpSessionTap {
       parsed = JSON.parse(rawText)
     } catch {
       this.countMethod('_unparsed')
-      this.enqueue(conn, cdpSessionFallback, '_tap.unparsed', 'high', false, { bytes: Buffer.byteLength(rawText, 'utf8') }, forceLive)
+      this.enqueue(conn, cdpSessionFallback, '_tap.unparsed', 'high', outerAmbiguous, { bytes: Buffer.byteLength(rawText, 'utf8') }, forceLive)
       return
     }
     if (!parsed || typeof parsed !== 'object' || typeof parsed.method !== 'string') {
@@ -423,7 +428,7 @@ export class CdpSessionTap {
     const cdpSession = scrubCdpSessionId(typeof parsed.sessionId === 'string' ? parsed.sessionId : cdpSessionFallback)
     const params: Record<string, unknown> = parsed.params && typeof parsed.params === 'object' ? parsed.params : {}
     onParsed?.(rawMethod, params)
-    const ambiguous = scanJsonDuplicateKeys(rawText)
+    const ambiguous = outerAmbiguous || scanJsonDuplicateKeys(rawText)
 
     this.countMethod(rawMethod)
     const safeMethod = scrubCdpIdent(rawMethod, MAX_METHOD_NAME_BYTES) ?? '_unknown'
@@ -435,7 +440,8 @@ export class CdpSessionTap {
         return
       }
       const innerSession = typeof params.sessionId === 'string' ? params.sessionId : cdpSession
-      this.handleCommand(conn, params.message, innerSession, depth + 1, undefined, forceLive, onParsed)
+      const innerTotalBytes = Math.max(rawTotalBytes ?? 0, Buffer.byteLength(params.message, 'utf8'))
+      this.handleCommand(conn, params.message, innerSession, depth + 1, innerTotalBytes, forceLive, onParsed, ambiguous)
       return
     }
 
