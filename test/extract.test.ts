@@ -377,3 +377,134 @@ test('SOAPAction evaluates secrets before truncation (B-16) and isAuth omits bod
   assert.equal(authRes.reqOmitted, 'auth-url')
   assert.ok(!JSON.stringify(authRes).includes('MyRawSecretPass'))
 })
+
+test('unified shared E1 body-shape handles formRequests batches, mutating scalar precedence, and data-service payloads on non-/jderest/ paths', () => {
+  const batchRes = extractSemantic({
+    url: new URL('https://e1.example/custom/batch'),
+    sanitizedPath: '/custom/batch',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({
+      formRequests: [
+        { formName: 'P01012_W01012B', formServiceAction: 'R' },
+        {
+          formName: 'P0411_W0411A',
+          version: 'ZJDE0001',
+          formServiceAction: 'U',
+          formActions: [{ command: 'DoAction', controlID: '12' }],
+        },
+      ],
+    })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(batchRes.actions.length, 1)
+  assert.equal(batchRes.actions[0].family, 'e1-ais')
+  assert.equal(batchRes.actions[0].op, 'ais:U')
+  assert.equal(batchRes.actions[0].details?.action, 'U')
+  assert.equal(batchRes.actions[0].details?.version, 'ZJDE0001')
+  assert.equal(batchRes.actions[0].details?.hasMutatingFormAction, true)
+  assert.deepEqual(batchRes.actions[0].details?.mutatingForms, ['P0411_W0411A'])
+  assert.ok(typeof batchRes.actions[0].details?.targetDigest === 'string')
+
+  const conflictRes = extractSemantic({
+    url: new URL('https://e1.example/custom/form'),
+    sanitizedPath: '/custom/form',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({
+      formName: 'P0411_W0411A',
+      formServiceAction: 'R',
+      actionRequest: { action: 'U' },
+    })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(conflictRes.actions[0].family, 'e1-ais')
+  assert.equal(conflictRes.actions[0].op, 'ais:U')
+  assert.equal(conflictRes.actions[0].details?.action, 'U')
+  assert.equal(conflictRes.actions[0].details?.conflictingActions, true)
+  assert.deepEqual(conflictRes.actions[0].details?.mutatingForms, ['P0411_W0411A'])
+
+  const dsRes = extractSemantic({
+    url: new URL('https://e1.example/custom/data'),
+    sanitizedPath: '/custom/data',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({
+      targetName: 'F0101',
+      targetType: 'table',
+      dataServiceType: 'BROWSE',
+    })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(dsRes.actions[0].family, 'e1-ais')
+  assert.equal(dsRes.actions[0].resource, 'F0101')
+  assert.equal(dsRes.actions[0].details?.targetType, 'table')
+  assert.equal(dsRes.actions[0].details?.dataServiceType, 'BROWSE')
+})
+
+test('single-pass GraphQL/SOAP fallbacks preserve dupKeys, binary reqOmitted, and bodyShape', () => {
+  const dupGql = extractSemantic({
+    url: new URL('https://app.example/api'),
+    sanitizedPath: '/api',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from('{"query":"query A { ok }","query":"mutation B { ok }"}'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(dupGql.dupKeys, true)
+  assert.equal(dupGql.graphqlOp, 'mixed')
+  assert.equal(dupGql.actions[0].family, 'graphql')
+  assert.equal(dupGql.actions[0].op, 'graphql:mixed')
+  assert.ok(dupGql.completeness.reasons?.includes('dupKeys'))
+  assert.equal(dupGql.bodyShape?.query, 'string')
+
+  const binSoap = extractSemantic({
+    url: new URL('https://bssv.example/VoucherManager'),
+    sanitizedPath: '/VoucherManager',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    hdr: { soapaction: '"SubmitOrder"' },
+    rawHeaders: {},
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(binSoap.reqOmitted, 'binary')
+  assert.equal(binSoap.bodyShape, undefined)
+  assert.equal(binSoap.actions[0].family, 'soap')
+  assert.equal(binSoap.actions[0].details?.soapAction, 'SubmitOrder')
+  assert.equal(binSoap.actions[0].details?.bodyRootQName, undefined)
+})

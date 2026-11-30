@@ -250,7 +250,7 @@ export function decodePathSegmentsStrict(rawPathname: string): { segments: strin
   return { segments, decodedPath: '/' + segments.join('/'), invalidEncoding }
 }
 
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
+export function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v))
 }
 
@@ -729,12 +729,360 @@ function keyedCI(obj: Record<string, unknown>, lowerKey: string): unknown[] {
 const E1_ENDPOINTS = new Set(['formservice', 'batchformservice', 'appstack', 'dataservice', 'orchestrator', 'file', 'tokenrequest', 'discover', 'defaultconfig'])
 const STRUCT_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/
 const E1_CONTROL_ID_RE = /^[A-Za-z0-9_.-]{1,32}$/
+const E1_ACTION_RE = /^[A-Za-z][A-Za-z0-9_-]{0,23}$/
+const E1_MUTATING_SCALAR_ACTIONS = new Set(['W', 'C', 'U', 'D'])
+const MAX_E1_NEST_DEPTH = 4
 const DBX_IDENT_RE = /^[A-Za-z0-9_.-]{1,64}$/
 
-function validateStructuralIdent(val: unknown, pattern: RegExp, allowNumeric = false): string | undefined {
+export function validateStructuralIdent(val: unknown, pattern: RegExp, allowNumeric = false): string | undefined {
   if (typeof val !== 'string' || !val || !pattern.test(val) || isSensitiveValue(val)) return undefined
   if (!allowNumeric && isDataLikeKey(val)) return undefined
   return val
+}
+
+function hasOwnDefined(obj: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(obj, key) && obj[key] !== undefined
+}
+
+function collectE1Containers(
+  unit: Record<string, unknown>,
+  onMalformed?: (kind: 'non-record' | 'over-depth' | 'cycle') => void,
+): Record<string, unknown>[] {
+  const containers: Record<string, unknown>[] = []
+  const seen = new Set<Record<string, unknown>>([unit])
+  const queue: Array<{ rec: Record<string, unknown>; depth: number }> = [{ rec: unit, depth: 0 }]
+  while (queue.length > 0) {
+    const { rec, depth } = queue.shift()!
+    containers.push(rec)
+    for (const subKey of ['actionRequest', 'formRequest'] as const) {
+      if (hasOwnDefined(rec, subKey)) {
+        const sub = rec[subKey]
+        if (!isPlainRecord(sub)) {
+          onMalformed?.('non-record')
+        } else if (seen.has(sub)) {
+          onMalformed?.('cycle')
+        } else if (depth >= MAX_E1_NEST_DEPTH) {
+          onMalformed?.('over-depth')
+        } else {
+          seen.add(sub)
+          queue.push({ rec: sub, depth: depth + 1 })
+        }
+      }
+    }
+  }
+  return containers
+}
+
+function hasE1UnitShape(unit: Record<string, unknown>): boolean {
+  let deepOrCyclic = false
+  const containers = collectE1Containers(unit, kind => {
+    if (kind === 'over-depth' || kind === 'cycle') deepOrCyclic = true
+  })
+  if (deepOrCyclic) return true
+  let hasFormName = false
+  let hasTargetName = false
+  let hasDataServiceType = false
+  let hasE1Marker = false
+  for (const c of containers) {
+    if (typeof c.formServiceAction === 'string') return true
+    if (hasOwnDefined(c, 'formName') && c.formName !== null) hasFormName = true
+    if (typeof c.targetName === 'string') hasTargetName = true
+    if (typeof c.dataServiceType === 'string') hasDataServiceType = true
+    if (
+      hasOwnDefined(c, 'formActions') ||
+      hasOwnDefined(c, 'formServiceAction') ||
+      hasOwnDefined(c, 'actionRequest') ||
+      hasOwnDefined(c, 'formRequest') ||
+      hasOwnDefined(c, 'dataServiceType')
+    ) {
+      hasE1Marker = true
+    }
+  }
+  return (hasFormName && hasE1Marker) || (hasTargetName && hasDataServiceType)
+}
+
+export function isE1BodyShape(obj: Record<string, unknown>): boolean {
+  if (hasE1UnitShape(obj)) return true
+  if (hasOwnDefined(obj, 'formRequests')) {
+    if (
+      Array.isArray(obj.formRequests) &&
+      obj.formRequests.some(
+        item =>
+          isPlainRecord(item) &&
+          (hasE1UnitShape(item) || typeof item.formName === 'string' || hasOwnDefined(item, 'formActions') || hasOwnDefined(item, 'formServiceAction')),
+      )
+    ) {
+      return true
+    }
+    if (hasOwnDefined(obj, 'formName') || hasOwnDefined(obj, 'formServiceAction') || hasOwnDefined(obj, 'formActions')) {
+      return true
+    }
+  }
+  return false
+}
+
+export type InspectE1Input = {
+  endpoint: string
+  effectiveMethod: string
+  sanitizedPath: string
+  isWrite: boolean
+  defaultCov: SemanticAction['coverage']
+  obj?: Record<string, unknown>
+  parsedJson?: unknown
+  structuredJsonParseFailed: boolean
+  makeTargetDigest: (resourceId?: string) => string
+}
+
+export function inspectE1Payload(input: InspectE1Input): SemanticAction {
+  const { endpoint, obj } = input
+
+  let malformedE1Action = false
+  let conflictingActions = false
+  let unattributedMutation = false
+  let hasMutatingFormAction = false
+  const mutatingForms = new Set<string>()
+  const allFormNames: string[] = []
+  const scalarActionValues: string[] = []
+  const emittedFormActions: Array<Record<string, string>> = []
+  let formActionsTotal = 0
+  let sawFormActionsField = false
+  let verIdent: string | undefined
+  let targetTypeIdent: string | undefined
+  let dsTypeIdent: string | undefined
+
+  const inspectE1Unit = (unit: Record<string, unknown>): boolean => {
+    const containers = collectE1Containers(unit, () => { malformedE1Action = true })
+    let hasUsableField = false
+    const unitFormNames: string[] = []
+    for (const c of containers) {
+      for (const fk of ['formName', 'targetName'] as const) {
+        if (hasOwnDefined(c, fk) && c[fk] !== null) {
+          if (typeof c[fk] === 'string' && (c[fk] as string).trim()) {
+            const ident = validateStructuralIdent(c[fk], STRUCT_IDENT_RE)
+            if (ident) { unitFormNames.push(ident); hasUsableField = true }
+            else malformedE1Action = true
+          } else {
+            malformedE1Action = true
+          }
+        }
+      }
+      if (!verIdent) verIdent = validateStructuralIdent(c.version, STRUCT_IDENT_RE)
+      if (!targetTypeIdent) targetTypeIdent = validateStructuralIdent(c.targetType, STRUCT_IDENT_RE)
+      if (!dsTypeIdent) dsTypeIdent = validateStructuralIdent(c.dataServiceType, STRUCT_IDENT_RE)
+    }
+    const uniqueUnitForms = [...new Set(unitFormNames)]
+    if (uniqueUnitForms.length > 1) malformedE1Action = true
+    const unitForm = uniqueUnitForms.length === 1 ? uniqueUnitForms[0] : undefined
+    if (unitForm) allFormNames.push(unitForm)
+
+    const unitScalars: string[] = []
+    for (const c of containers) {
+      for (const k of ['action', 'formServiceAction'] as const) {
+        if (hasOwnDefined(c, k) && c[k] !== null) {
+          if (typeof c[k] === 'string' && (c[k] as string).trim()) {
+            const v = (c[k] as string).trim()
+            if (!validateStructuralIdent(v, E1_ACTION_RE)) malformedE1Action = true
+            unitScalars.push(v)
+            scalarActionValues.push(v)
+            hasUsableField = true
+          } else {
+            malformedE1Action = true
+          }
+        }
+      }
+    }
+    if (new Set(unitScalars.map(s => s.toUpperCase())).size > 1) conflictingActions = true
+    let unitMutates = unitScalars.some(s => E1_MUTATING_SCALAR_ACTIONS.has(s.toUpperCase()))
+
+    for (const c of containers) {
+      if (hasOwnDefined(c, 'formActions')) {
+        sawFormActionsField = true
+        if (Array.isArray(c.formActions)) {
+          for (const a of c.formActions) {
+            const idx = formActionsTotal++
+            if (!isPlainRecord(a)) {
+              malformedE1Action = true
+              if (idx < 32) emittedFormActions.push({ command: 'unknown' })
+              continue
+            }
+            const item: Record<string, string> = {}
+            const rawCmd = a.command
+            if (typeof rawCmd !== 'string' || !rawCmd.trim()) {
+              malformedE1Action = true
+            } else {
+              const trimmedCmd = rawCmd.trim()
+              const safeCmd = validateStructuralIdent(trimmedCmd, STRUCT_IDENT_RE)
+              if (rawCmd !== trimmedCmd || !safeCmd) {
+                malformedE1Action = true
+              }
+              if (safeCmd) item.command = safeCmd
+              hasUsableField = true
+              if (E1_MUTATING_FORM_COMMANDS.has(trimmedCmd.toLowerCase())) {
+                unitMutates = true
+                hasMutatingFormAction = true
+              }
+            }
+            if (idx < 32) {
+              const cid = validateStructuralIdent(a.controlID, E1_CONTROL_ID_RE, true)
+              if (cid) item.controlID = cid
+              emittedFormActions.push(item)
+            }
+          }
+        } else {
+          malformedE1Action = true
+        }
+      }
+      if (typeof c.dataServiceType === 'string' && c.dataServiceType.trim()) hasUsableField = true
+      if ((typeof c.findOnEntry === 'string' && c.findOnEntry.trim()) || typeof c.findOnEntry === 'boolean') hasUsableField = true
+      if (typeof c.returnControlIDs === 'string' && c.returnControlIDs.trim()) hasUsableField = true
+      if (
+        (typeof c.maxPageSize === 'string' && c.maxPageSize.trim()) ||
+        (typeof c.maxPageSize === 'number' && Number.isFinite(c.maxPageSize))
+      ) {
+        hasUsableField = true
+      }
+    }
+    if (unitMutates) {
+      if (unitForm) mutatingForms.add(unitForm)
+      else unattributedMutation = true
+    }
+    return hasUsableField
+  }
+
+  if (obj) {
+    const rootUsable = inspectE1Unit(obj)
+    if (input.isWrite && (endpoint === 'formservice' || endpoint === 'dataservice') && !rootUsable) {
+      malformedE1Action = true
+    }
+    if (hasOwnDefined(obj, 'formRequests')) {
+      if (Array.isArray(obj.formRequests) && obj.formRequests.length > 0) {
+        for (const item of obj.formRequests) {
+          if (!isPlainRecord(item) || !inspectE1Unit(item)) malformedE1Action = true
+        }
+      } else {
+        malformedE1Action = true
+      }
+    } else if (endpoint === 'batchformservice' && input.isWrite) {
+      malformedE1Action = true
+    }
+  } else if (
+    input.parsedJson !== undefined ||
+    input.structuredJsonParseFailed ||
+    (input.isWrite && (endpoint === 'formservice' || endpoint === 'batchformservice' || endpoint === 'dataservice'))
+  ) {
+    malformedE1Action = true
+  }
+
+  const primaryForm = [...new Set(allFormNames)][0]
+  const mutatingScalar = scalarActionValues.find(s => E1_MUTATING_SCALAR_ACTIONS.has(s.toUpperCase()))
+  const actIdent = validateStructuralIdent(mutatingScalar ?? scalarActionValues[0], E1_ACTION_RE)
+  const details: Record<string, unknown> = {
+    ...(primaryForm && { formName: primaryForm }),
+    ...(mutatingForms.size > 0 && { mutatingForms: [...mutatingForms].sort() }),
+    ...(unattributedMutation && { unattributedMutation: true }),
+    ...(verIdent && { version: verIdent }),
+    ...(actIdent && { action: actIdent }),
+    ...(conflictingActions && { conflictingActions: true }),
+    ...(targetTypeIdent && { targetType: targetTypeIdent }),
+    ...(dsTypeIdent && { dataServiceType: dsTypeIdent }),
+    ...(sawFormActionsField && hasMutatingFormAction && { hasMutatingFormAction: true }),
+    ...(sawFormActionsField && { formActions: emittedFormActions }),
+    ...(sawFormActionsField && formActionsTotal > 32 && { formActionsTruncated: true }),
+    ...(malformedE1Action && { malformedE1Action: true }),
+    ...(input.isWrite && { targetDigest: input.makeTargetDigest(primaryForm) }),
+  }
+  return {
+    family: 'e1-ais',
+    op: actIdent ? `${endpoint}:${actIdent}` : `${endpoint}:${input.effectiveMethod}`,
+    resource: primaryForm ?? input.sanitizedPath,
+    ...(Object.keys(details).length > 0 && { details }),
+    coverage: input.defaultCov,
+  }
+}
+
+export type PreparedExtractBody = {
+  hasBody: boolean
+  isBinary: boolean
+  binaryReason?: 'multipart' | 'binary' | 'invalid-utf8'
+  decodedText?: string
+  isJson: boolean
+  parsedJson?: unknown
+  obj?: Record<string, unknown>
+  dupKeys: boolean
+  structuredJsonParseFailed: boolean
+  reasons: string[]
+}
+
+function emptyPreparedBody(): PreparedExtractBody {
+  return {
+    hasBody: false,
+    isBinary: false,
+    isJson: false,
+    dupKeys: false,
+    structuredJsonParseFailed: false,
+    reasons: [],
+  }
+}
+
+export function prepareExtractBody(
+  rawBuf: Buffer,
+  reqType: string | undefined,
+  bodyComplete: boolean,
+): PreparedExtractBody {
+  const hasBody = rawBuf.length > 0
+  const reasons: string[] = []
+  let isBinary = false
+  let binaryReason: PreparedExtractBody['binaryReason']
+  let decodedText: string | undefined
+  if (hasBody) {
+    if (isBinaryContentType(reqType) || hasBinaryMagic(rawBuf)) {
+      isBinary = true
+      binaryReason = reqType === 'multipart/form-data' ? 'multipart' : 'binary'
+      reasons.push(binaryReason)
+    } else {
+      const text = decodeUtf8Prefix(rawBuf, !bodyComplete)
+      if (text === null) {
+        isBinary = true
+        binaryReason = 'invalid-utf8'
+        reasons.push('invalid-utf8')
+      } else {
+        decodedText = text
+      }
+    }
+  }
+
+  let parsedJson: unknown
+  let isJson = false
+  let dupKeys = false
+  let structuredJsonParseFailed = false
+  if (decodedText !== undefined) {
+    const trimmed = decodedText.trimStart()
+    const looksJson = reqType === 'application/json' || Boolean(reqType?.endsWith('+json')) || trimmed.startsWith('{') || trimmed.startsWith('[')
+    const parsed = parseJsonSafe(decodedText)
+    if (parsed.ok) {
+      isJson = true
+      parsedJson = parsed.value
+      dupKeys = parsed.dupKeys
+      if (dupKeys) reasons.push('dupKeys')
+    } else if (looksJson) {
+      structuredJsonParseFailed = true
+      reasons.push('json-parse-failed')
+    }
+  }
+
+  const obj = isJson && isPlainRecord(parsedJson) ? parsedJson : undefined
+  return {
+    hasBody,
+    isBinary,
+    ...(binaryReason && { binaryReason }),
+    ...(decodedText !== undefined && { decodedText }),
+    isJson,
+    ...(isJson && { parsedJson }),
+    ...(obj && { obj }),
+    dupKeys,
+    structuredJsonParseFailed,
+    reasons,
+  }
 }
 
 export type ExtractInput = {
@@ -766,33 +1114,51 @@ export type ExtractOutput = {
   decodeComplete: boolean
 }
 
+export type ExtractSemanticDetailed = {
+  output: ExtractOutput
+  body: PreparedExtractBody
+  genericFallback: boolean
+}
+
 export function extractSemantic(input: ExtractInput): ExtractOutput {
+  return extractSemanticWithBody(input).output
+}
+
+export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDetailed {
   const reasons: string[] = [...(input.transportReasons ?? [])]
 
   if (input.kind === 'upgrade') {
     return {
-      actions: [{ family: 'upgrade', op: 'upgrade:websocket', resource: input.sanitizedPath, coverage: 'complete' }],
-      completeness: { transport: 'not-read', decode: 'none', extract: 'complete', reasons: reasons.length ? reasons : undefined },
-      decodeComplete: true,
+      output: {
+        actions: [{ family: 'upgrade', op: 'upgrade:websocket', resource: input.sanitizedPath, coverage: 'complete' }],
+        completeness: { transport: 'not-read', decode: 'none', extract: 'complete', reasons: reasons.length ? reasons : undefined },
+        decodeComplete: true,
+      },
+      body: emptyPreparedBody(),
+      genericFallback: false,
     }
   }
 
   const decodedPathInfo = decodePathSegmentsStrict(input.url.pathname)
   if (input.isWrite && decodedPathInfo.invalidEncoding) {
     return {
-      actions: [{
-        family: input.connectionType ?? (input.surface === 'api' ? 'api' : 'rest'),
-        op: 'ambiguous_path_encoding',
-        resource: input.sanitizedPath,
-        coverage: 'unknown',
-      }],
-      completeness: {
-        transport: input.transport,
-        decode: input.decodedBuf?.length ? (input.bodyComplete ? 'complete' : 'truncated') : 'none',
-        extract: 'opaque',
-        reasons: [...reasons, 'ambiguous-path-encoding'],
+      output: {
+        actions: [{
+          family: input.connectionType ?? (input.surface === 'api' ? 'api' : 'rest'),
+          op: 'ambiguous_path_encoding',
+          resource: input.sanitizedPath,
+          coverage: 'unknown',
+        }],
+        completeness: {
+          transport: input.transport,
+          decode: input.decodedBuf?.length ? (input.bodyComplete ? 'complete' : 'truncated') : 'none',
+          extract: 'opaque',
+          reasons: [...reasons, 'ambiguous-path-encoding'],
+        },
+        decodeComplete: input.bodyComplete,
       },
-      decodeComplete: input.bodyComplete,
+      body: emptyPreparedBody(),
+      genericFallback: false,
     }
   }
 
@@ -807,42 +1173,9 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const decodeComplete = input.bodyComplete
     if (input.isLive && !reasons.includes('live')) reasons.push('live')
 
-    const hasBody = rawBuf.length > 0
-    let isBinary = false
-    let decodedText: string | undefined
-    if (hasBody) {
-      if (isBinaryContentType(input.reqType) || hasBinaryMagic(rawBuf)) {
-        isBinary = true
-        reasons.push(input.reqType === 'multipart/form-data' ? 'multipart' : 'binary')
-      } else {
-        const text = decodeUtf8Prefix(rawBuf, !input.bodyComplete)
-        if (text === null) {
-          isBinary = true
-          reasons.push('invalid-utf8')
-        } else {
-          decodedText = text
-        }
-      }
-    }
-
-    let parsedJson: unknown
-    let isJson = false
-    let dupKeys = false
-    let structuredJsonParseFailed = false
-    if (decodedText !== undefined) {
-      const trimmed = decodedText.trimStart()
-      const looksJson = input.reqType === 'application/json' || Boolean(input.reqType?.endsWith('+json')) || trimmed.startsWith('{') || trimmed.startsWith('[')
-      const parsed = parseJsonSafe(decodedText)
-      if (parsed.ok) {
-        isJson = true
-        parsedJson = parsed.value
-        dupKeys = parsed.dupKeys
-        if (dupKeys) reasons.push('dupKeys')
-      } else if (looksJson) {
-        structuredJsonParseFailed = true
-        reasons.push('json-parse-failed')
-      }
-    }
+    const body = prepareExtractBody(rawBuf, input.reqType, input.bodyComplete)
+    if (body.reasons.length) reasons.push(...body.reasons)
+    const { hasBody, isBinary, decodedText, isJson, parsedJson, obj, dupKeys, structuredJsonParseFailed } = body
 
     let bodyShape: Record<string, string> | undefined
     if (!input.isLive && hasBody && !isBinary) {
@@ -859,7 +1192,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const decodedLowerPath = decodedPathInfo.decodedPath.toLowerCase()
     const actions: SemanticAction[] = []
     let extractStatus: Completeness['extract'] = 'none'
-    const obj = isJson && isPlainRecord(parsedJson) ? parsedJson : undefined
+    let genericFallback = false
 
     const surface: 'browser' | 'api' = input.surface ?? 'browser'
     const makeTargetDigest = (resourceId?: string, bodySelector?: string, connTypeOverride?: string) =>
@@ -1141,177 +1474,23 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
       }
-    } else if (decodedLowerPath.includes('/jderest/')) {
-      const m = /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(decodedPathInfo.decodedPath)
+    } else if (decodedLowerPath.includes('/jderest/') || (surface === 'browser' && !input.isLive && obj && isE1BodyShape(obj))) {
+      const isJderestPath = decodedLowerPath.includes('/jderest/')
+      const m = isJderestPath ? /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(decodedPathInfo.decodedPath) : null
       const rawEndpoint = m ? m[1].toLowerCase() : 'ais'
-      const endpoint = E1_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : 'ais'
+      const endpoint = isJderestPath && E1_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : 'ais'
 
-      let malformedE1Action = false
-      let conflictingActions = false
-      let unattributedMutation = false
-      let hasMutatingFormAction = false
-      const mutatingForms = new Set<string>()
-      const allFormNames: string[] = []
-      const scalarActionValues: string[] = []
-      const allRawActions: unknown[] = []
-      let sawFormActionsField = false
-
-      const MAX_E1_NEST_DEPTH = 4
-      const inspectE1Unit = (unit: Record<string, unknown>): boolean => {
-        const containers: Record<string, unknown>[] = []
-        const seen = new Set<Record<string, unknown>>([unit])
-        const queue: Array<{ rec: Record<string, unknown>; depth: number }> = [{ rec: unit, depth: 0 }]
-        while (queue.length > 0) {
-          const { rec, depth } = queue.shift()!
-          containers.push(rec)
-          for (const subKey of ['actionRequest', 'formRequest'] as const) {
-            if (Object.hasOwn(rec, subKey) && rec[subKey] !== undefined) {
-              const sub = rec[subKey]
-              if (!isPlainRecord(sub) || depth >= MAX_E1_NEST_DEPTH || seen.has(sub)) {
-                malformedE1Action = true
-              } else {
-                seen.add(sub)
-                queue.push({ rec: sub, depth: depth + 1 })
-              }
-            }
-          }
-        }
-        let hasUsableField = false
-        const unitFormNames: string[] = []
-        for (const c of containers) {
-          for (const fk of ['formName', 'targetName'] as const) {
-            if (fk in c && c[fk] !== undefined && c[fk] !== null) {
-              if (typeof c[fk] === 'string' && (c[fk] as string).trim()) {
-                const ident = validateStructuralIdent(c[fk], STRUCT_IDENT_RE)
-                if (ident) { unitFormNames.push(ident); hasUsableField = true }
-                else malformedE1Action = true
-              } else {
-                malformedE1Action = true
-              }
-            }
-          }
-        }
-        const uniqueUnitForms = [...new Set(unitFormNames)]
-        if (uniqueUnitForms.length > 1) malformedE1Action = true
-        const unitForm = uniqueUnitForms.length === 1 ? uniqueUnitForms[0] : undefined
-        if (unitForm) allFormNames.push(unitForm)
-
-        const unitScalars: string[] = []
-        for (const c of containers) {
-          for (const k of ['action', 'formServiceAction'] as const) {
-            if (k in c && c[k] !== undefined && c[k] !== null) {
-              if (typeof c[k] === 'string' && (c[k] as string).trim()) {
-                const v = (c[k] as string).trim()
-                unitScalars.push(v)
-                scalarActionValues.push(v)
-                hasUsableField = true
-              } else {
-                malformedE1Action = true
-              }
-            }
-          }
-        }
-        if (new Set(unitScalars.map(s => s.toUpperCase())).size > 1) conflictingActions = true
-        let unitMutates = unitScalars.some(s => ['W', 'C', 'U', 'D'].includes(s.toUpperCase()))
-
-        for (const c of containers) {
-          if ('formActions' in c && c.formActions !== undefined) {
-            sawFormActionsField = true
-            if (Array.isArray(c.formActions)) {
-              for (const a of c.formActions) {
-                allRawActions.push(a)
-                if (!isPlainRecord(a)) { malformedE1Action = true; continue }
-                const cmd = a.command
-                if (typeof cmd !== 'string' || !cmd.trim()) { malformedE1Action = true; continue }
-                const trimmedCmd = cmd.trim()
-                if (cmd !== trimmedCmd || !STRUCT_IDENT_RE.test(cmd)) {
-                  malformedE1Action = true
-                }
-                hasUsableField = true
-                if (E1_MUTATING_FORM_COMMANDS.has(trimmedCmd.toLowerCase())) {
-                  unitMutates = true
-                  hasMutatingFormAction = true
-                }
-              }
-            } else {
-              malformedE1Action = true
-            }
-          }
-          if (typeof c.dataServiceType === 'string' && c.dataServiceType.trim()) hasUsableField = true
-          if ((typeof c.findOnEntry === 'string' && c.findOnEntry.trim()) || typeof c.findOnEntry === 'boolean') hasUsableField = true
-          if (typeof c.returnControlIDs === 'string' && c.returnControlIDs.trim()) hasUsableField = true
-          if (
-            (typeof c.maxPageSize === 'string' && c.maxPageSize.trim()) ||
-            (typeof c.maxPageSize === 'number' && Number.isFinite(c.maxPageSize))
-          ) {
-            hasUsableField = true
-          }
-        }
-        if (unitMutates) {
-          if (unitForm) mutatingForms.add(unitForm)
-          else unattributedMutation = true
-        }
-        return hasUsableField
-      }
-
-      if (obj) {
-        const rootUsable = inspectE1Unit(obj)
-        if (input.isWrite && (endpoint === 'formservice' || endpoint === 'dataservice') && !rootUsable) {
-          malformedE1Action = true
-        }
-        if ('formRequests' in obj && obj.formRequests !== undefined) {
-          if (Array.isArray(obj.formRequests) && obj.formRequests.length > 0) {
-            for (const item of obj.formRequests) {
-              if (!isPlainRecord(item) || !inspectE1Unit(item)) malformedE1Action = true
-            }
-          } else {
-            malformedE1Action = true
-          }
-        } else if (endpoint === 'batchformservice' && input.isWrite) {
-          malformedE1Action = true
-        }
-      } else if (
-        parsedJson !== undefined ||
-        structuredJsonParseFailed ||
-        (input.isWrite && (endpoint === 'formservice' || endpoint === 'batchformservice' || endpoint === 'dataservice'))
-      ) {
-        malformedE1Action = true
-      }
-
-      const primaryForm = [...new Set(allFormNames)][0]
-      const mutatingScalar = scalarActionValues.find(s => ['W', 'C', 'U', 'D'].includes(s.toUpperCase()))
-      const actIdent = validateStructuralIdent(mutatingScalar ?? scalarActionValues[0], /^[A-Za-z][A-Za-z0-9_-]{0,23}$/)
-      const formActions = sawFormActionsField
-        ? allRawActions.slice(0, 32).map(a => {
-            if (!isPlainRecord(a)) return { command: 'unknown' }
-            return {
-              command: validateStructuralIdent(a.command, STRUCT_IDENT_RE),
-              controlID: validateStructuralIdent(a.controlID, E1_CONTROL_ID_RE, true),
-            }
-          })
-        : undefined
-      const details: Record<string, unknown> = {
-        formName: primaryForm,
-        mutatingForms: mutatingForms.size > 0 ? [...mutatingForms].sort() : undefined,
-        unattributedMutation: unattributedMutation || undefined,
-        version: validateStructuralIdent(obj?.version, STRUCT_IDENT_RE),
-        action: actIdent,
-        conflictingActions: conflictingActions || undefined,
-        targetType: validateStructuralIdent(obj?.targetType, STRUCT_IDENT_RE),
-        dataServiceType: validateStructuralIdent(obj?.dataServiceType, STRUCT_IDENT_RE),
-        hasMutatingFormAction: sawFormActionsField && hasMutatingFormAction ? true : undefined,
-        formActions,
-        formActionsTruncated: sawFormActionsField && allRawActions.length > 32 ? true : undefined,
-        malformedE1Action: malformedE1Action || undefined,
-        targetDigest: input.isWrite ? makeTargetDigest(primaryForm) : undefined,
-      }
-      actions.push({
-        family: 'e1-ais',
-        op: actIdent ? `${endpoint}:${actIdent}` : `${endpoint}:${input.effectiveMethod}`,
-        resource: primaryForm ?? input.sanitizedPath,
-        details,
-        coverage: defaultCov,
-      })
+      actions.push(inspectE1Payload({
+        endpoint,
+        effectiveMethod: input.effectiveMethod,
+        sanitizedPath: input.sanitizedPath,
+        isWrite: input.isWrite,
+        defaultCov,
+        obj,
+        parsedJson,
+        structuredJsonParseFailed,
+        makeTargetDigest: resourceId => makeTargetDigest(resourceId),
+      }))
       extractStatus = fullyIntact ? 'complete' : 'partial'
     } else if (isService) {
       actions.push({
@@ -1326,6 +1505,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       })
       extractStatus = isBinary || structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
     } else if (input.isWrite) {
+      genericFallback = true
       actions.push({
         family: input.surface === 'api' ? 'api' : 'rest',
         op: `${input.surface === 'api' ? 'api' : 'rest'}:${input.effectiveMethod}`,
@@ -1334,34 +1514,44 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
         coverage: isBinary || structuredJsonParseFailed ? 'partial' : defaultCov,
       })
       extractStatus = isBinary || structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
+    } else {
+      genericFallback = true
     }
 
     return {
-      actions,
-      bodyShape: bodyShape && Object.keys(bodyShape).length > 0 ? bodyShape : undefined,
-      dupKeys: dupKeys ? true : undefined,
-      completeness: {
-        transport: input.transport,
-        decode: decodeStatus,
-        extract: extractStatus,
-        reasons: reasons.length > 0 ? reasons : undefined,
+      output: {
+        actions,
+        bodyShape: bodyShape && Object.keys(bodyShape).length > 0 ? bodyShape : undefined,
+        dupKeys: dupKeys ? true : undefined,
+        completeness: {
+          transport: input.transport,
+          decode: decodeStatus,
+          extract: extractStatus,
+          reasons: reasons.length > 0 ? reasons : undefined,
+        },
+        decodeComplete,
       },
-      decodeComplete,
+      body,
+      genericFallback,
     }
   } catch {
     return {
-      actions: isDatabricksSqlSubmit
-        ? [{ family: 'databricks', op: 'databricks:sql_unknown', resource: input.sanitizedPath, details: { sqlClass: 'unknown', uninspectable: true }, coverage: 'unknown' }]
-        : input.isWrite
-          ? [{ family: input.surface === 'api' ? 'api' : 'rest', op: `${input.surface === 'api' ? 'api' : 'rest'}:${input.effectiveMethod}`, resource: input.sanitizedPath, coverage: 'unknown' }]
-          : [],
-      completeness: {
-        transport: input.transport,
-        decode: 'none',
-        extract: 'none',
-        reasons: [...reasons, 'extractor-error'],
+      output: {
+        actions: isDatabricksSqlSubmit
+          ? [{ family: 'databricks', op: 'databricks:sql_unknown', resource: input.sanitizedPath, details: { sqlClass: 'unknown', uninspectable: true }, coverage: 'unknown' }]
+          : input.isWrite
+            ? [{ family: input.surface === 'api' ? 'api' : 'rest', op: `${input.surface === 'api' ? 'api' : 'rest'}:${input.effectiveMethod}`, resource: input.sanitizedPath, coverage: 'unknown' }]
+            : [],
+        completeness: {
+          transport: input.transport,
+          decode: 'none',
+          extract: 'none',
+          reasons: [...reasons, 'extractor-error'],
+        },
+        decodeComplete: false,
       },
-      decodeComplete: false,
+      body: emptyPreparedBody(),
+      genericFallback: false,
     }
   }
 }

@@ -1,18 +1,15 @@
 import zlib from 'node:zlib'
 import {
-  isDataLikeKey,
   isSensitiveValue,
-  parseJsonSafe,
   scrubStructuralKey,
   scrubText,
   truncateUtf8HeadTail,
 } from './shared/redact.ts'
 import {
-  E1_MUTATING_FORM_COMMANDS,
   MAX_PREFIX_BYTES,
-  computeTargetDigest,
-  decodeUtf8Prefix,
-  extractSemantic as sharedExtractSemantic,
+  extractSemanticWithBody,
+  isPlainRecord,
+  validateStructuralIdent,
   type Completeness,
   type SemanticAction,
 } from './shared/classify.ts'
@@ -227,171 +224,7 @@ export type ExtractOutput = {
   reqOmitted?: BodyOmittedReason
 }
 
-const STRUCT_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/
-const E1_CONTROL_ID_RE = /^[A-Za-z0-9_.-]{1,32}$/
 const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/
-
-function validateStructuralIdent(val: unknown, pattern: RegExp, allowNumeric = false): string | undefined {
-  if (typeof val !== 'string' || !val) return undefined
-  if (!pattern.test(val) || isSensitiveValue(val)) return undefined
-  if (!allowNumeric && isDataLikeKey(val)) return undefined
-  return val
-}
-
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return Boolean(v && typeof v === 'object' && !Array.isArray(v))
-}
-
-function hasNestedE1FormName(node: Record<string, unknown>, depth = 0): boolean {
-  if (typeof node.formName === 'string') return true
-  if (depth >= 4) return false
-  return (
-    (isPlainRecord(node.formRequest) && hasNestedE1FormName(node.formRequest, depth + 1)) ||
-    (isPlainRecord(node.actionRequest) && hasNestedE1FormName(node.actionRequest, depth + 1))
-  )
-}
-
-function classifyBrowserE1BodyShape(
-  obj: Record<string, unknown>,
-  input: ExtractInput,
-  defaultCov: SemanticAction['coverage'],
-): SemanticAction {
-  const details: Record<string, unknown> = {}
-  const containers: Record<string, unknown>[] = []
-  let malformedE1Action = false
-  const collectContainers = (node: Record<string, unknown>, depth: number) => {
-    containers.push(node)
-    for (const subKey of ['actionRequest', 'formRequest'] as const) {
-      if (subKey in node && node[subKey] !== undefined) {
-        if (depth < 4 && isPlainRecord(node[subKey])) {
-          collectContainers(node[subKey] as Record<string, unknown>, depth + 1)
-        } else {
-          malformedE1Action = true
-        }
-      }
-    }
-  }
-  collectContainers(obj, 0)
-
-  const formNames: string[] = []
-  const scalarActions: string[] = []
-  const allRawActions: unknown[] = []
-  let sawFormActions = false
-  let verIdent: string | undefined
-  let targetTypeIdent: string | undefined
-  let dsTypeIdent: string | undefined
-
-  for (const c of containers) {
-    for (const fk of ['formName', 'targetName'] as const) {
-      if (fk in c && c[fk] !== undefined && c[fk] !== null) {
-        if (typeof c[fk] === 'string' && (c[fk] as string).trim()) {
-          const ident = validateStructuralIdent(c[fk], STRUCT_IDENT_RE)
-          if (ident) formNames.push(ident)
-          else malformedE1Action = true
-        } else {
-          malformedE1Action = true
-        }
-      }
-    }
-    if (!verIdent) verIdent = validateStructuralIdent(c.version, STRUCT_IDENT_RE)
-    if (!targetTypeIdent) targetTypeIdent = validateStructuralIdent(c.targetType, STRUCT_IDENT_RE)
-    if (!dsTypeIdent) dsTypeIdent = validateStructuralIdent(c.dataServiceType, STRUCT_IDENT_RE)
-
-    for (const ak of ['action', 'formServiceAction'] as const) {
-      if (ak in c && c[ak] !== undefined && c[ak] !== null) {
-        if (typeof c[ak] === 'string' && (c[ak] as string).trim()) {
-          scalarActions.push((c[ak] as string).trim())
-        } else {
-          malformedE1Action = true
-        }
-      }
-    }
-
-    if ('formActions' in c && c.formActions !== undefined) {
-      sawFormActions = true
-      if (Array.isArray(c.formActions)) {
-        for (const a of c.formActions) allRawActions.push(a)
-      } else {
-        malformedE1Action = true
-      }
-    }
-  }
-
-  const uniqueForms = [...new Set(formNames)]
-  if (uniqueForms.length > 1) malformedE1Action = true
-  const formIdent = uniqueForms.length === 1 ? uniqueForms[0] : undefined
-  if (formIdent) details.formName = formIdent
-  if (verIdent) details.version = verIdent
-
-  const conflictingActions = new Set(scalarActions.map(s => s.toUpperCase())).size > 1
-  const rawAction = scalarActions[0]
-  const actIdent = validateStructuralIdent(rawAction, /^[A-Za-z][A-Za-z0-9_-]{0,23}$/)
-  if (rawAction && !actIdent) malformedE1Action = true
-  if (actIdent) details.action = actIdent
-  if (targetTypeIdent) details.targetType = targetTypeIdent
-  if (dsTypeIdent) details.dataServiceType = dsTypeIdent
-
-  let hasMutatingFormAction = false
-  if (sawFormActions) {
-    const emitted: Array<Record<string, string>> = []
-    for (let i = 0; i < allRawActions.length; i++) {
-      const a = allRawActions[i]
-      if (!isPlainRecord(a)) {
-        malformedE1Action = true
-        if (i < 32) emitted.push({ command: 'unknown' })
-        continue
-      }
-      const item: Record<string, string> = {}
-      const rawCmd = a.command
-      if (typeof rawCmd !== 'string' || !rawCmd.trim()) {
-        malformedE1Action = true
-      } else {
-        const trimmedCmd = rawCmd.trim()
-        if (rawCmd !== trimmedCmd) malformedE1Action = true
-        if (E1_MUTATING_FORM_COMMANDS.has(trimmedCmd.toLowerCase())) hasMutatingFormAction = true
-        const cmd = validateStructuralIdent(trimmedCmd, STRUCT_IDENT_RE)
-        if (cmd) item.command = cmd
-        else malformedE1Action = true
-      }
-      const cid = validateStructuralIdent(a.controlID, E1_CONTROL_ID_RE, true)
-      if (cid) item.controlID = cid
-      if (i < 32) emitted.push(item)
-    }
-    details.formActions = emitted
-    if (hasMutatingFormAction) details.hasMutatingFormAction = true
-    if (allRawActions.length > 32) details.formActionsTruncated = true
-  }
-
-  const mutates = hasMutatingFormAction || scalarActions.some(a => ['W', 'C', 'U', 'D'].includes(a.toUpperCase()))
-  let unattributedMutation = false
-  if (mutates) {
-    if (formIdent) details.mutatingForms = [formIdent]
-    else unattributedMutation = true
-  }
-  if (malformedE1Action) details.malformedE1Action = true
-  if (conflictingActions) details.conflictingActions = true
-  if (unattributedMutation) details.unattributedMutation = true
-
-  if (input.isWrite) {
-    details.targetDigest = computeTargetDigest({
-      surface: 'browser',
-      host: input.url.hostname,
-      port: input.url.port,
-      scheme: input.url.protocol.replace(/:$/, ''),
-      rawPathname: input.url.pathname,
-      rawSearch: input.url.search,
-      resourceId: formIdent,
-    })
-  }
-
-  return {
-    family: 'e1-ais',
-    op: actIdent ? `ais:${actIdent}` : `ais:${input.effectiveMethod}`,
-    resource: formIdent ?? input.sanitizedPath,
-    ...(Object.keys(details).length && { details }),
-    coverage: defaultCov,
-  }
-}
 
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   const reasons: string[] = [...(input.transportReasons ?? [])]
@@ -434,9 +267,9 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const hasBody = rawBuf.length > 0
     const effectiveBodyComplete = input.bodyComplete && decodeComplete
 
-    // Delegate shared core classification (ambiguous path encoding, SharePoint, /jderest/ E1 AIS,
-    // binary/UTF-8/JSON parsing, bodyShape, dupKeys, REST fallback).
-    const shared = sharedExtractSemantic({
+    // Delegate shared core classification (ambiguous path encoding, SharePoint, /jderest/ & browser
+    // body-shape E1 AIS, binary/UTF-8/JSON parsing, bodyShape, dupKeys, REST fallback).
+    const { output: shared, body, genericFallback } = extractSemanticWithBody({
       url: input.url,
       sanitizedPath: input.sanitizedPath,
       method: input.method,
@@ -454,50 +287,27 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       isLive: input.isLive,
     })
 
-    const sharedReasons = shared.completeness.reasons ?? []
-    const isBinary = sharedReasons.includes('binary') || sharedReasons.includes('multipart') || sharedReasons.includes('invalid-utf8')
-    const dupKeys = shared.dupKeys === true
+    const dupKeys = body.dupKeys
     const fullyIntact = effectiveBodyComplete && !dupKeys
     const defaultCov: SemanticAction['coverage'] = fullyIntact ? 'complete' : 'partial'
 
     let actions = shared.actions
     let extractStatus = shared.completeness.extract
     let graphqlOp: GraphqlOp | undefined
-    const outReasons = [...sharedReasons]
+    const outReasons = [...(shared.completeness.reasons ?? [])]
 
     // Browser-only classifiers run only when shared fell through to generic REST or empty actions.
-    const isGenericFallback =
-      actions.length === 0 ||
-      (actions.length === 1 && actions[0].family === 'rest' && actions[0].op !== 'ambiguous_path_encoding')
-
-    if (isGenericFallback && !omitBody) {
-      const decodedText = hasBody && !isBinary ? decodeUtf8Prefix(rawBuf, !effectiveBodyComplete) ?? undefined : undefined
-      const parsed = decodedText !== undefined ? parseJsonSafe(decodedText) : undefined
-      const parsedJson = parsed?.ok ? parsed.value : undefined
-      const obj = parsed?.ok && parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)
-        ? (parsedJson as Record<string, unknown>)
-        : undefined
+    if (genericFallback && !omitBody) {
+      const { decodedText, isJson, parsedJson, obj } = body
       const lowerPath = input.url.pathname.toLowerCase()
 
-      // 1. Body-shape E1 AIS detection (non-/jderest/ paths)
-      const isE1Shape = Boolean(
-        obj &&
-        hasNestedE1FormName(obj) &&
-        (Array.isArray(obj.formActions) || typeof obj.formServiceAction === 'string' || 'actionRequest' in obj || 'formRequest' in obj),
-      )
-
-      if (isE1Shape && obj) {
-        actions = [classifyBrowserE1BodyShape(obj, input, defaultCov)]
-        extractStatus = fullyIntact ? 'complete' : 'partial'
-      }
-
-      // 2. GraphQL
-      else if (
+      // 1. GraphQL
+      if (
         lowerPath.includes('/graphql') ||
-        (obj && (typeof obj.query === 'string' || (obj.extensions && typeof obj.extensions === 'object' && 'persistedQuery' in (obj.extensions as Record<string, unknown>)))) ||
-        (Array.isArray(parsedJson) && parsedJson.length > 0 && parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)))
+        (obj && (typeof obj.query === 'string' || (isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions))) ||
+        (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)))
       ) {
-        const allItems = Array.isArray(parsedJson) ? parsedJson : obj ? [obj] : []
+        const allItems = isJson && Array.isArray(parsedJson) ? parsedJson : obj ? [obj] : []
         const batchTruncated = allItems.length > 16
         if (batchTruncated) outReasons.push('batch-truncated')
         const gqlActions: SemanticAction[] = []
@@ -505,22 +315,21 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
 
         for (let idx = 0; idx < allItems.length; idx++) {
           const rawItem = allItems[idx]
-          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          if (!isPlainRecord(rawItem)) {
             opsSeen.push('mixed')
             if (idx < 16) {
               gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: input.sanitizedPath, coverage: 'unknown' })
             }
             continue
           }
-          const rec = rawItem as Record<string, unknown>
-          const qStr = typeof rec.query === 'string' ? rec.query : undefined
-          const opNameRaw = typeof rec.operationName === 'string' ? rec.operationName : undefined
-          const hasPersisted = Boolean(rec.extensions && typeof rec.extensions === 'object' && 'persistedQuery' in (rec.extensions as Record<string, unknown>))
+          const qStr = typeof rawItem.query === 'string' ? rawItem.query : undefined
+          const opNameRaw = typeof rawItem.operationName === 'string' ? rawItem.operationName : undefined
+          const hasPersisted = isPlainRecord(rawItem.extensions) && 'persistedQuery' in rawItem.extensions
           const safeOpName = validateStructuralIdent(opNameRaw, GQL_IDENT_RE)
 
           let varKeys: string[] | undefined
-          if (idx < 16 && rec.variables && typeof rec.variables === 'object' && !Array.isArray(rec.variables)) {
-            varKeys = Object.keys(rec.variables as Record<string, unknown>).slice(0, 32).map(k => scrubStructuralKey(k))
+          if (idx < 16 && isPlainRecord(rawItem.variables)) {
+            varKeys = Object.keys(rawItem.variables).slice(0, 32).map(k => scrubStructuralKey(k))
           }
 
           if (!qStr && hasPersisted) {
@@ -585,7 +394,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
         }
       }
 
-      // 3. SOAP
+      // 2. SOAP
       else if (
         input.hdr?.soapaction ||
         ((input.reqType === 'text/xml' || input.reqType === 'application/soap+xml' || input.reqType === 'application/xml') &&
@@ -622,7 +431,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     if (input.isWrite && (hadBody || input.isLive || input.isAuth)) {
       if (input.isLive) reqOmitted = 'live'
       else if (input.isAuth) reqOmitted = 'auth-url'
-      else if (isBinary) reqOmitted = 'binary'
+      else if (body.isBinary) reqOmitted = 'binary'
       else reqOmitted = 'policy-profile'
     }
     if (!omitBody && (!input.bodyComplete || !decodeComplete) && (hasBody || input.transport === 'truncated')) {
