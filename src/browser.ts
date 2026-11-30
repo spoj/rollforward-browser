@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
+import path from 'node:path'
 import { chromium, type Browser, type Page } from 'playwright-core'
 import { CdpSessionTap, type CdpEntry } from './cdp-tap.ts'
 import { page } from './page.ts'
@@ -133,6 +134,7 @@ export type BrowserSessionOptions = {
   auditV2?: AuditV2Config
   byteBudget?: ByteBudget
   sealTimeoutMs?: number
+  startTimeoutMs?: number
 }
 
 export class BrowserSession {
@@ -343,64 +345,117 @@ export class BrowserSession {
 
   async start(state: unknown, cdpUrl: string, headers: Record<string, string>) {
     if (this.stopped) throw new Error('session stopped before startup')
-    if (state) this.vault.ingestStorageState(state)
-    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 })
-    const proxyOpts = {
-      auditV2: this.auditV2,
-      vault: this.vault,
-      getCdpCursor: () => this.cdpTap?.currentCursor ?? 0,
-      isLiveOrCooldown: () => this.isLiveOrCooldown(),
-      byteBudget: this.opts.byteBudget,
+    const startTimeoutMs = this.opts.startTimeoutMs ?? Number(process.env.BROWSER_START_TIMEOUT_MS ?? 60_000)
+    const deadline = Date.now() + startTimeoutMs
+    const timeoutErr = () => Object.assign(new Error(`session startup timed out after ${startTimeoutMs}ms`), { status: 504 })
+    const remaining = () => {
+      const rem = deadline - Date.now()
+      if (rem <= 0) throw timeoutErr()
+      return rem
     }
-    this.proxy = startProxy(
-      `${this.dir}/proxy.sock`,
-      this.site,
-      tlsKey,
-      () => this.drivers > 0,
-      this.log,
-      this.audit ? () => this.scheduleShot(undefined, 'write') : undefined,
-      () => this.driverGen,
-      proxyOpts,
-    )
-    await this.proxy.ready
-    if (this.stopped) throw new Error('session stopped during startup')
-    this.containerStarted = true
-    const runPromise = podman(['run', '-d', '--rm', '--name', this.container, '--label', this.label, ...containerFlags, '-v', `${this.dir}:/run/rollforward-browser`, 'rollforward-browser', spki])
-    this.podmanRunPromise = runPromise
+    const raceDeadline = <T>(p: Promise<T>): Promise<T> => {
+      const rem = remaining()
+      void p.catch(() => {})
+      let timer: NodeJS.Timeout | undefined
+      return Promise.race([
+        p,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(timeoutErr()), rem)
+          timer.unref()
+        }),
+      ]).finally(() => clearTimeout(timer))
+    }
+
     try {
-      await runPromise
-    } finally {
-      if (this.podmanRunPromise === runPromise) this.podmanRunPromise = undefined
-    }
-    if (this.stopped) throw new Error('session stopped during startup')
-    for (let i = 0; !this.wsPath; i++) {
-      if (this.stopped) throw new Error('session stopped during startup')
-      this.wsPath = await cdpVersion(this.cdpSocket).catch(e => { if (i === 100) throw e; return '' })
-      if (!this.wsPath) await new Promise(r => setTimeout(r, 100))
-    }
-    if (this.stopped) throw new Error('session stopped during startup')
-    const pw = await chromium.connectOverCDP(cdpUrl, {
-      headers: { ...headers, 'x-rf-internal': this.internalNonce },
-      noDefaults: true,
-    })
-    if (this.stopped) {
-      await withTimeout(pw.close(), this.opts.sealTimeoutMs ?? SEAL_STEP_TIMEOUT_MS, undefined)
-      throw new Error('session stopped during startup')
-    }
-    this.pw = pw
-    const ctx = this.pw.contexts()[0]
-    await ctx.addInitScript(noPasskeys)
-    if (state) await ctx.setStorageState(state as any)
-    if (this.audit) {
-      const watch = (p: Page) => {
-        p.on('framenavigated', f => { if (f === p.mainFrame()) this.scheduleShot(p, 'nav') })
-        p.on('load', () => this.scheduleShot(p, 'load'))
-        p.on('download', () => this.scheduleShot(p, 'download'))
+      if (state) this.vault.ingestStorageState(state)
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+      const proxyOpts = {
+        auditV2: this.auditV2,
+        vault: this.vault,
+        getCdpCursor: () => this.cdpTap?.currentCursor ?? 0,
+        isLiveOrCooldown: () => this.isLiveOrCooldown(),
+        byteBudget: this.opts.byteBudget,
       }
-      ctx.on('page', p => { watch(p); this.scheduleShot(p, 'tab') })
-      for (const p of ctx.pages()) watch(p)
+      this.proxy = startProxy(
+        `${this.dir}/proxy.sock`,
+        this.site,
+        tlsKey,
+        () => this.drivers > 0,
+        this.log,
+        this.audit ? () => this.scheduleShot(undefined, 'write') : undefined,
+        () => this.driverGen,
+        proxyOpts,
+      )
+      await raceDeadline(this.proxy.ready)
+      if (this.stopped) throw new Error('session stopped during startup')
+      this.containerStarted = true
+      const runPromise = podman(
+        ['run', '-d', '--rm', '--name', this.container, '--label', this.label, ...containerFlags, '-v', `${this.dir}:/run/rollforward-browser`, 'rollforward-browser', spki],
+        undefined,
+        remaining(),
+      )
+      this.podmanRunPromise = runPromise
+      try {
+        await runPromise
+      } finally {
+        if (this.podmanRunPromise === runPromise) this.podmanRunPromise = undefined
+      }
+      if (this.stopped) throw new Error('session stopped during startup')
+      while (!this.wsPath) {
+        if (this.stopped) throw new Error('session stopped during startup')
+        const rem = remaining()
+        this.wsPath = await cdpVersion(this.cdpSocket, Math.min(2_000, rem)).catch(e => {
+          if (Date.now() >= deadline) throw timeoutErr()
+          return ''
+        })
+        if (!this.wsPath) {
+          const sleepMs = Math.min(100, remaining())
+          await new Promise(r => setTimeout(r, sleepMs))
+        }
+      }
+      if (this.stopped) throw new Error('session stopped during startup')
+      const pwPromise = chromium.connectOverCDP(cdpUrl, {
+        headers: { ...headers, 'x-rf-internal': this.internalNonce },
+        noDefaults: true,
+        timeout: remaining(),
+      })
+      pwPromise.then(
+        b => {
+          if (this.stopped && b !== this.pw) {
+            void withTimeout(b.close(), this.opts.sealTimeoutMs ?? SEAL_STEP_TIMEOUT_MS, undefined)
+          }
+        },
+        () => {},
+      )
+      const pw = await raceDeadline(pwPromise)
+      if (this.stopped) {
+        await withTimeout(pw.close(), this.opts.sealTimeoutMs ?? SEAL_STEP_TIMEOUT_MS, undefined)
+        throw new Error('session stopped during startup')
+      }
+      this.pw = pw
+      const ctx = this.pw.contexts()[0]
+      await raceDeadline(ctx.addInitScript(noPasskeys))
+      if (state) await raceDeadline(ctx.setStorageState(state as any))
+      if (this.audit) {
+        const watch = (p: Page) => {
+          p.on('framenavigated', f => { if (f === p.mainFrame()) this.scheduleShot(p, 'nav') })
+          p.on('load', () => this.scheduleShot(p, 'load'))
+          p.on('download', () => this.scheduleShot(p, 'download'))
+        }
+        ctx.on('page', p => { watch(p); this.scheduleShot(p, 'tab') })
+        for (const p of ctx.pages()) watch(p)
+      }
+      if (this.site.start_url) {
+        const p = ctx.pages()[0] ?? await raceDeadline(ctx.newPage())
+        await raceDeadline(p.goto(this.site.start_url, { waitUntil: 'commit', timeout: remaining() }))
+      }
+    } catch (e: any) {
+      if (Date.now() >= deadline && e && typeof e === 'object' && e.status === undefined) {
+        e.status = 504
+      }
+      await this.seal().catch(() => {})
+      throw e
     }
-    if (this.site.start_url) await (ctx.pages()[0] ?? await ctx.newPage()).goto(this.site.start_url, { waitUntil: 'commit' })
   }
 
   onDriverStart() {
@@ -691,12 +746,27 @@ export class BrowserSession {
         reject(Object.assign(new Error('payload too large'), { status: 413 }))
         return
       }
+      if (filePath.endsWith('/')) {
+        req.resume()
+        reject(Object.assign(new Error('cannot write to symlink or directory'), { status: 400 }))
+        return
+      }
+      const deadline = Date.now() + timeoutMs
+      const tmpPath = path.posix.join(
+        path.posix.dirname(filePath),
+        `.rf-upload-${crypto.randomBytes(8).toString('hex')}`,
+      )
       let settled = false
       let total = 0
+      let reqEnded = false
+      let promoted = false
       const errChunks: Buffer[] = []
       let errBytes = 0
-      const script = 'if [ -L "$1" ] || [ -d "$1" ]; then echo "cannot write to symlink or directory" >&2; exit 40; fi; mkdir -p -- "$(dirname "$1")" && cat > "$1"'
-      const p = spawn('podman', ['exec', '-i', this.container, 'sh', '-c', script, 'sh', filePath], { stdio: ['pipe', 'ignore', 'pipe'] })
+      const writeScript = 'if [ -L "$1" ] || [ -d "$1" ]; then echo "cannot write to symlink or directory" >&2; exit 40; fi; mkdir -p -- "$(dirname -- "$1")" && cat > "$2" || { rc=$?; rm -f -- "$2"; exit "$rc"; }'
+      const p = spawn('podman', ['exec', '-i', this.container, 'sh', '-c', writeScript, 'sh', filePath, tmpPath], { stdio: ['pipe', 'ignore', 'pipe'] })
+      const cleanupTmp = () => {
+        void podman(['exec', this.container, 'rm', '-f', '--', tmpPath], undefined, 5_000).catch(() => {})
+      }
       const killChild = () => {
         try { p.stdin.destroy() } catch {}
         try { p.kill('SIGKILL') } catch {}
@@ -732,6 +802,7 @@ export class BrowserSession {
         }
       }
       const onEnd = () => {
+        reqEnded = true
         if (!p.stdin.destroyed) p.stdin.end()
       }
       const onReqError = (err: Error) => {
@@ -755,16 +826,44 @@ export class BrowserSession {
           errBytes += c.length
         }
       })
-      p.on('error', err => finish(() => reject(err)))
-      p.on('close', (code, signal) => finish(() => {
-        if (code === 0 && signal === null) {
-          resolve()
-        } else {
-          const msg = Buffer.concat(errChunks).toString().trim() || (signal ? `podman killed by ${signal}` : `podman exited with code ${code}`)
-          const status = code === 40 ? 400 : 500
-          reject(Object.assign(new Error(msg), { status }))
+      p.on('error', err => {
+        cleanupTmp()
+        finish(() => reject(err))
+      })
+      p.on('close', (code, signal) => {
+        if (settled || !reqEnded || !req.complete || code !== 0 || signal !== null) {
+          if (!promoted) cleanupTmp()
+          finish(() => {
+            if (code === 0 && signal === null) {
+              reject(Object.assign(new Error('request aborted'), { status: 400 }))
+              return
+            }
+            const msg = Buffer.concat(errChunks).toString().trim() || (signal ? `podman killed by ${signal}` : `podman exited with code ${code}`)
+            const status = code === 40 ? 400 : 500
+            reject(Object.assign(new Error(msg), { status }))
+          })
+          return
         }
-      }))
+        const rem = deadline - Date.now()
+        if (rem <= 0) {
+          cleanupTmp()
+          finish(() => reject(Object.assign(new Error('file write timed out'), { status: 504 })))
+          return
+        }
+        const commitScript = 'if [ -L "$1" ] || [ -d "$1" ]; then rm -f -- "$2"; echo "cannot write to symlink or directory" >&2; exit 40; fi; mv -f -- "$2" "$1" || { rc=$?; rm -f -- "$2"; exit "$rc"; }'
+        podman(['exec', this.container, 'sh', '-c', commitScript, 'sh', filePath, tmpPath], undefined, rem).then(
+          () => {
+            promoted = true
+            finish(() => resolve())
+          },
+          err => {
+            cleanupTmp()
+            const msg = (err as Error)?.message ?? 'file commit failed'
+            const status = msg.includes('cannot write to symlink or directory') ? 400 : msg.includes('timed out') ? 504 : 500
+            finish(() => reject(Object.assign(new Error(msg), { status })))
+          },
+        )
+      })
       req.on('data', onData)
       req.on('end', onEnd)
       req.on('error', onReqError)

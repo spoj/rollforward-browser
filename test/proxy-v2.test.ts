@@ -345,3 +345,50 @@ test('CONNECT after stopAdmission/finalizeAtSeal attaches socket error handler b
     assert.equal(sock.destroyed, true, `${mode}: socket destroyed on RST`)
   }
 })
+
+test('A2-02: vault secrets equal to fixed V2Entry keys or site hostname never crash proxy or corrupt schema keys', async t => {
+  const vault = new SecretVault()
+  vault.addTrustedHeader('authority')
+  vault.addTrustedDrive('method')
+  vault.addTrustedDrive('status')
+  vault.addTrustedDrive('t.example')
+
+  const { sendReq, log } = await setupHarness(t, { vault })
+  const r = await sendReq(
+    'POST',
+    '/submit',
+    { 'content-type': 'application/json' },
+    JSON.stringify({ authority: 'secret-val', normal: 1 }),
+  )
+  assert.equal(r.status, 200)
+  const entry = log.find((e): e is V2Entry => !e.rec && e.path === '/submit')
+  assert.ok(entry, 'V2Entry must be recorded with intact top-level keys')
+  assert.equal(entry.method, 'POST')
+  assert.equal(entry.status, 200)
+  assert.equal(entry.isWrite, true)
+  assert.equal(typeof entry.authority, 'string')
+  assert.ok(entry.authority.includes('[REDACTED:vault]'), 'authority value still scrubbed')
+  assert.equal(entry.bodyShape?.['[REDACTED:vault]'], 'string', 'nested bodyShape key still scrubbed')
+  assert.equal(entry.bodyShape?.normal, 'number')
+})
+
+test('A2-19: slow request whose headers arrive after streamTimeoutMs reports final HTTP status in http_end', async t => {
+  const { sendReq, setHandler, log } = await setupHarness(t, { streamTimeoutMs: 50 })
+  setHandler((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(201, { 'content-type': 'application/json' }).end('{"created":true}')
+    }, 130)
+  })
+  const r = await sendReq('POST', '/slow-create', { 'content-type': 'application/json' }, '{"a":1}')
+  assert.equal(r.status, 201)
+
+  const initial = log.find((e): e is V2Entry => !e.rec && e.path === '/slow-create')
+  const late = log.find(e => e.rec === 'http_end' && e.ref === initial?.n)
+  assert.ok(initial)
+  assert.equal(initial.status, 0)
+  assert.equal(initial.incomplete, true)
+  assert.ok(late && late.rec === 'http_end')
+  assert.equal(late.status, 201)
+  assert.equal(late.incomplete, undefined)
+  assert.ok((late.resBytes ?? 0) > 0)
+})

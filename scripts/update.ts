@@ -220,10 +220,12 @@ export type DeployDeps = {
   sh: ShFn
   fetchFn?: typeof fetch
   sleepFn?: (ms: number) => Promise<unknown>
+  nowFn?: () => number
   recordBad: (target: string) => void
   log?: (msg: string) => void
   drainAttempts?: number
   drainIntervalMs?: number
+  drainDeadlineMs?: number
   answerAttempts?: number
   answerIntervalMs?: number
 }
@@ -233,8 +235,10 @@ export type DeployDeps = {
 export async function drainService(health: string, auth: Record<string, string>, deps: DeployDeps): Promise<void> {
   const fetchFn = deps.fetchFn ?? fetch
   const sleepFn = deps.sleepFn ?? sleep
-  const attempts = deps.drainAttempts ?? 420
+  const nowFn = deps.nowFn ?? (() => performance.now())
+  const attempts = deps.drainAttempts ?? 360
   const intervalMs = deps.drainIntervalMs ?? 5_000
+  const deadline = nowFn() + (deps.drainDeadlineMs ?? 30 * 60_000)
   const pid = () => {
     try {
       return deps.sh('systemctl', '--user', 'show', '--property=MainPID', '--value', 'rollforward-browser')
@@ -253,11 +257,14 @@ export async function drainService(health: string, auth: Record<string, string>,
   for (
     let i = 0;
     i < attempts &&
+    nowFn() < deadline &&
     pid() === was &&
     !(await fetchFn(new URL('/drained', health), { headers: auth, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }).then(r => r.ok, () => false));
     i++
   ) {
-    await sleepFn(intervalMs)
+    const remaining = deadline - nowFn()
+    if (remaining <= 0) break
+    await sleepFn(Math.min(intervalMs, remaining))
   }
 }
 
@@ -312,7 +319,11 @@ export async function deployWithRollback(
   }
 
   // Recorded first, so a way back that fails too doesn't drain the service again at the next tick.
-  deps.recordBad(opts.target)
+  try {
+    deps.recordBad(opts.target)
+  } catch (e) {
+    log(`failed to record bad release ${opts.target}: ${(e as Error).message}`)
+  }
   try {
     moveCheckout(opts.target, opts.current, opts.fresh && 'rollforward-browser:previous', deps.sh)
     log(`back on ${opts.current}; ${opts.target} won't be tried again`)

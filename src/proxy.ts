@@ -68,6 +68,7 @@ export type LateOutcomeEntry = {
   rec: 'http_end'
   ref: number
   t: string
+  status?: number
   reqBytes?: number
   resBytes?: number
   ms: number
@@ -184,6 +185,7 @@ const plain = (socket: net.Socket) => {
 }
 
 const extractAuthorityHost = (authority: string): string => {
+  if (typeof authority !== 'string') return ''
   if (authority.startsWith('[')) {
     const end = authority.indexOf(']')
     return end >= 0 ? authority.slice(0, end + 1) : authority
@@ -397,10 +399,10 @@ export function startProxy(
     if (sealed) return null
 
     const draft: V2Entry = { n: cursorCounter + 1, ...entryWithoutN }
-    const scrubbed = scrubDeep(draft, vault)
+    const isSiteWrite = draft.isWrite && matches(site.hosts, extractAuthorityHost(draft.authority))
+    const scrubbed = scrubDeep(draft, vault, { skipTopLevelKeys: true })
     const bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
     const avail = maxLogBytes - logBytes - inflightSiteWrites * MAX_ENTRY_BYTES
-    const isSiteWrite = scrubbed.isWrite && matches(site.hosts, extractAuthorityHost(scrubbed.authority))
 
     if (bytes > avail && !hadSiteWriteReservation) {
       if (!isSiteWrite) droppedGets++
@@ -416,7 +418,7 @@ export function startProxy(
 
   const appendLateOutcome = (rec: Omit<LateOutcomeEntry, 'n'>): void => {
     if (sealed) return
-    const full = scrubDeep({ n: cursorCounter + 1, ...rec }, vault)
+    const full = scrubDeep({ n: cursorCounter + 1, ...rec }, vault, { skipTopLevelKeys: true })
     const bytes = Buffer.byteLength(JSON.stringify(full), 'utf8')
     if (logBytes + bytes > maxLogBytes + 64 * 1024) {
       droppedLateOutcomes++
@@ -716,6 +718,7 @@ export function startProxy(
         rec: 'http_end',
         ref: emittedN,
         t: new Date().toISOString(),
+        ...(status > 0 && { status }),
         reqBytes: totalReqBytes,
         resBytes,
         ms: Math.round(performance.now() - startMs),

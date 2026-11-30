@@ -335,7 +335,7 @@ export class CdpSessionTap {
         return null
       }
     }
-    const entry = scrubDeep({ n: ++this.cursor, ...rec }, this.opts.vault)
+    const entry = scrubDeep({ n: ++this.cursor, ...rec }, this.opts.vault, { skipTopLevelKeys: true })
     this.entries.push(entry)
     return entry
   }
@@ -666,7 +666,7 @@ export class CdpSessionTap {
       droppedCdp: this.droppedCdp,
       droppedHighSeverity: this.droppedHighSeverity,
     }
-    this.entries.push(scrubDeep(summary, this.opts.vault))
+    this.entries.push(scrubDeep(summary, this.opts.vault, { skipTopLevelKeys: true }))
     this.sealed = true
     return { cdpCursor: this.cursor, droppedCdp: this.droppedCdp }
   }

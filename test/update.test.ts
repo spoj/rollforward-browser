@@ -272,3 +272,59 @@ test('acquireLock enforces non-blocking exclusive flock, releases on crash, and 
   assert.ok(l3, 'lock must be acquirable immediately after holder SIGKILL')
   await l3.release()
 })
+
+test('drainService enforces monotonic stop deadline even on slow /drained polls (A2-06)', async () => {
+  let fakeNow = 10_000
+  let polls = 0
+  const sleeps: number[] = []
+  await drainService('http://127.0.0.1:8797/sessions', {}, {
+    sh: (_cmd, ...args) => (args.includes('--property=MainPID') ? '4242' : ''),
+    fetchFn: (async () => {
+      polls++
+      fakeNow += 5_000 // Simulate 5s slow/timing-out fetch on every poll
+      return new Response('busy', { status: 503 })
+    }) as typeof fetch,
+    sleepFn: async ms => {
+      sleeps.push(ms)
+      fakeNow += ms
+    },
+    nowFn: () => fakeNow,
+    drainAttempts: 360,
+    drainIntervalMs: 5_000,
+    drainDeadlineMs: 22_000,
+    recordBad: () => {},
+  })
+  // Elapsed: poll1 (+5s=5s) -> sleep 5s (10s) -> poll2 (+5s=15s) -> sleep 5s (20s) -> poll3 (+5s=25s >= 22s -> break!)
+  assert.equal(polls, 3, 'must stop once monotonic deadline expires without looping all 360 attempts')
+  assert.deepEqual(sleeps, [5_000, 5_000])
+})
+
+test('deployWithRollback still rolls back and restarts service when recordBad throws ENOSPC (A2-16)', async () => {
+  const cmds: string[] = []
+  const logs: string[] = []
+  const ok = await deployWithRollback(
+    {
+      current: 'v0.3.3',
+      target: 'v0.3.4',
+      fresh: 'ghcr.io/spoj/rollforward-browser:v0.3.4',
+      health: 'http://127.0.0.1:8797/sessions',
+      auth: { authorization: 'Bearer k' },
+    },
+    {
+      sh: (cmd, ...args) => {
+        cmds.push([cmd, ...args].join(' '))
+        if (args.includes('--property=MainPID')) return '0'
+        if (args[0] === 'checkout' && args.includes('v0.3.4')) throw new Error('ENOSPC: no space left on device')
+        return ''
+      },
+      sleepFn: async () => {},
+      recordBad: () => { throw new Error('ENOSPC: write failed') },
+      log: msg => logs.push(msg),
+    },
+  )
+  assert.equal(ok, false)
+  assert.ok(logs.some(l => l.includes('failed to record bad release v0.3.4')))
+  assert.ok(cmds.includes('git checkout -q --detach v0.3.3'), 'must still roll back checkout despite recordBad error')
+  assert.ok(cmds.includes('podman tag rollforward-browser:previous rollforward-browser'), 'must still restore previous image')
+  assert.ok(cmds.includes('systemctl --user start rollforward-browser'), 'must still restart service')
+})

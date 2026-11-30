@@ -485,17 +485,19 @@ export class SecretVault {
   }
 }
 
-export function scrubDeep<T>(value: T, vault?: SecretVault): T {
+export function scrubDeep<T>(value: T, vault?: SecretVault, opts?: { skipTopLevelKeys?: boolean }): T {
   if (!vault || vault.empty || value == null) return value
+  const skipTopLevelKeys = opts?.skipTopLevelKeys === true
   const walk = (v: unknown, depth: number): unknown => {
     if (depth > 16 || v == null) return v
     if (typeof v === 'string') return vault.scrub(v).text
     if (Array.isArray(v)) return v.map(el => walk(el, depth + 1))
     if (typeof v === 'object') {
       const out: Record<string, unknown> = {}
+      const keepKeys = skipTopLevelKeys && depth === 0
       for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
-        const sk = vault.scrub(k)
-        out[sk.count > 0 ? '[REDACTED:vault]' : k] = walk(child, depth + 1)
+        const key = keepKeys ? k : (vault.scrub(k).count > 0 ? '[REDACTED:vault]' : k)
+        out[key] = walk(child, depth + 1)
       }
       return out
     }

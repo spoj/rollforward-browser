@@ -14,10 +14,23 @@ const port = Number(process.env.BROWSER_PORT ?? 8797)
 const host = process.env.BROWSER_HOST ?? '127.0.0.1'
 const postTtlGcMs = Number(process.env.BROWSER_POST_TTL_GC_MS ?? 25 * 60_000)
 const maxSealedPerClient = Number(process.env.BROWSER_MAX_SEALED_PER_CLIENT ?? 8)
-const drainDurationMs = Number(process.env.BROWSER_DRAIN_MS ?? 30 * 60_000)
+const drainDurationMs = Number(process.env.BROWSER_DRAIN_MS ?? 35 * 60_000)
+const drainSoftMs = Number(process.env.BROWSER_DRAIN_SOFT_MS ?? Math.min(30 * 60_000, drainDurationMs))
 const MAX_JSON_BODY_BYTES = Number(process.env.BROWSER_MAX_JSON_BYTES ?? 2 * 1024 * 1024)
+const MAX_SESSION_OPEN_BYTES = Number(
+  process.env.BROWSER_MAX_SESSION_JSON_BYTES ??
+    (process.env.BROWSER_MAX_JSON_BYTES !== undefined ? MAX_JSON_BODY_BYTES : 16 * 1024 * 1024),
+)
 const MAX_FILE_READ_BYTES = Number(process.env.BROWSER_MAX_FILE_READ_BYTES ?? 100 * 1024 * 1024)
 const MAX_FILE_UPLOAD_BYTES = Number(process.env.BROWSER_MAX_FILE_UPLOAD_BYTES ?? 50 * 1024 * 1024)
+
+const cdpHostForUrl = (rawHost: string): string => {
+  const trimmed = rawHost.trim()
+  if (!trimmed || trimmed === '0.0.0.0') return '127.0.0.1'
+  const unbracketed = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed
+  if (unbracketed === '::' || unbracketed === '0:0:0:0:0:0:0:0') return '[::1]'
+  return unbracketed.includes(':') ? `[${unbracketed}]` : unbracketed
+}
 
 const keys = process.env.BROWSER_KEYS ?? (process.env.BROWSER_KEY ? `default:${process.env.BROWSER_KEY}` : '')
 if (!keys.trim()) throw new Error('BROWSER_KEYS or BROWSER_KEY must be set')
@@ -48,6 +61,7 @@ const sessions = new Map<string, Session>()
 // collected with DELETE, its request log with it, or 30 minutes have passed, GET /drained answers 200, for the update to move it and
 // restart the service.
 let drainUntil = 0
+let drainSoftDeadline = 0
 let drainTimer: NodeJS.Timeout | undefined
 let shuttingDown = false
 let listeningSucceeded = false
@@ -56,11 +70,14 @@ let startupCleanupPromise: Promise<void> | undefined
 let blocklistInterval: NodeJS.Timeout | undefined
 
 process.on('SIGUSR2', () => {
-  if (drainUntil > Date.now()) return
-  drainUntil = Date.now() + drainDurationMs
+  const now = Date.now()
+  if (drainUntil > now) return
+  drainSoftDeadline = now + drainSoftMs
+  drainUntil = now + drainDurationMs
   clearTimeout(drainTimer)
   drainTimer = setTimeout(() => {
     drainUntil = 0
+    drainSoftDeadline = 0
     drainTimer = undefined
   }, drainDurationMs)
   drainTimer.unref()
@@ -175,8 +192,24 @@ function checkSealedCap(clientName: string) {
   }
 }
 
+function validateStorageState(raw: unknown): void {
+  if (raw === undefined || raw === null) return
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw fail(400, 'state must be a storage-state object')
+  }
+  const st = raw as Record<string, unknown>
+  if (st.cookies !== undefined && !Array.isArray(st.cookies)) {
+    throw fail(400, 'state.cookies must be an array')
+  }
+  if (st.origins !== undefined && !Array.isArray(st.origins)) {
+    throw fail(400, 'state.origins must be an array')
+  }
+}
+
 // A site's lists and headers are checked here, as one that the proxy can't use would end the service, every client's sessions with it.
 async function open(spec: any, client: typeof clients[number]) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw fail(400, 'request body must be an object')
+  validateStorageState(spec.state)
   const { site } = spec
   if (!site || !names(site.hosts) || !names(site.except ?? []) || site.via && !names(site.via.hosts)) throw fail(400, 'hosts, except and via.hosts: names such as sso.example.com, or *.example.com for any under it')
   const rawInternal = spec.internalHosts ?? site.internalHosts
@@ -209,7 +242,7 @@ async function open(spec: any, client: typeof clients[number]) {
   )
   sessions.set(id, s)
   try {
-    await s.start(spec.state, `ws://${host}:${port}/sessions/${id}/cdp`, { authorization: `Bearer ${client.key}` })
+    await s.start(spec.state, `ws://${cdpHostForUrl(host)}:${port}/sessions/${id}/cdp`, { authorization: `Bearer ${client.key}` })
   } catch (e) {
     sessions.delete(id)
     try {
@@ -268,16 +301,23 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     if (!blocklist) throw fail(503, 'blocklists not loaded yet')
     return json(res, 200, Object.fromEntries(searchParams.getAll('host').map(host => [host, isBlocked(domainToASCII(host))])))
   }
-  if (drainUntil && drainUntil <= Date.now()) {
+  const now = Date.now()
+  if (drainUntil && drainUntil <= now) {
     drainUntil = 0
+    drainSoftDeadline = 0
     clearTimeout(drainTimer)
     drainTimer = undefined
   }
-  const draining = drainUntil > Date.now()
-  if (pathname === '/drained' && req.method === 'GET') return json(res, draining && !sessions.size ? 200 : 503, { open: sessions.size })
+  const draining = drainUntil > now
+  if (pathname === '/drained' && req.method === 'GET') {
+    return json(res, draining && (!sessions.size || now >= drainSoftDeadline) ? 200 : 503, { open: sessions.size })
+  }
   if (pathname === '/sessions' && req.method === 'POST' && draining) throw fail(503, 'updating: try again in a few minutes')
-  if (pathname === '/sessions' && req.method === 'POST') return json(res, 201, await open(parseJson(await body(req, MAX_JSON_BODY_BYTES)), client))
-  if (pathname === '/sessions' && req.method === 'GET') return json(res, 200, [...sessions.values()].filter(s => s.client === client.name && !s.starting).map(s => ({ id: s.id, expires: s.expires, closed: !!s.closing })))
+  if (pathname === '/sessions' && req.method === 'POST') return json(res, 201, await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client))
+  if (pathname === '/sessions' && req.method === 'GET') {
+    if (!startupCleanupDone) throw fail(503, 'startup cleanup in progress')
+    return json(res, 200, [...sessions.values()].filter(s => s.client === client.name && !s.starting).map(s => ({ id: s.id, expires: s.expires, closed: !!s.closing })))
+  }
   const [, id, rest] = pathname.match(/^\/sessions\/([^/]+)(.*)$/) ?? []
   const s = sessions.get(id)
   if (!s || s.client !== client.name || s.starting) throw fail(404, 'no such session')

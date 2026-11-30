@@ -254,3 +254,26 @@ test('SecretVault bucketed LRU preserves eviction/refresh semantics and avoids O
   for (let i = 562; i < 1100; i++) vault.addToken(mk(i))
   assert.equal(vault.scrub(`promoted=${mk(51)}`).text, 'promoted=[REDACTED:vault]')
 })
+
+test('scrubDeep with skipTopLevelKeys preserves fixed record keys while scrubbing values and nested map keys (A2-02)', () => {
+  const vault = new SecretVault()
+  vault.addTrustedHeader('authority')
+  vault.addTrustedDrive('method')
+  vault.addTrustedDrive('status')
+
+  const rec = {
+    authority: 'authority.example:443',
+    method: 'POST',
+    status: 200,
+    bodyShape: { authority: 'string', method: 'string', ok: 'number' },
+  }
+  const scrubbed = scrubDeep(rec, vault, { skipTopLevelKeys: true })
+  assert.equal('authority' in scrubbed, true)
+  assert.equal('method' in scrubbed, true)
+  assert.equal('status' in scrubbed, true)
+  assert.equal(scrubbed.authority, '[REDACTED:vault].example:443')
+  assert.equal(scrubbed.bodyShape['[REDACTED:vault]'], 'string')
+  assert.equal('authority' in scrubbed.bodyShape, false)
+  assert.equal('method' in scrubbed.bodyShape, false)
+  assert.equal(scrubbed.bodyShape.ok, 'number')
+})
