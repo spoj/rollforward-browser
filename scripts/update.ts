@@ -5,8 +5,8 @@
 // changes nothing, and the next tick tries again. If the service doesn't answer after the move, code and image go back, and that
 // release isn't tried again; if going back fails too, the service restarts as the checkout is, never left drained.
 //   node scripts/update.ts      (BROWSER_KEYS or BROWSER_KEY, BROWSER_HOST, and BROWSER_PORT if not 8797, from the service's environment file)
-import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -131,44 +131,30 @@ export function selectTarget(releases: GithubRelease[], bad: string[]): { target
   return { target, barrier }
 }
 
-export function acquireLock(lockPath: string): Promise<UpdateLock | null> {
+export async function acquireLock(lockPath: string): Promise<UpdateLock | null> {
   mkdirSync(dirname(lockPath), { recursive: true })
-  return new Promise((resolveLock, rejectLock) => {
-    const child = spawn('flock', ['-n', '-E', '75', lockPath, 'sh', '-c', 'printf ok; exec cat'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    let settled = false
-    let errBuf = ''
-    child.stderr.on('data', d => { errBuf += d.toString() })
-    child.stdin.on('error', () => {})
-    child.stdout.once('data', () => {
-      if (settled) return
-      settled = true
-      child.unref()
-      child.stdin.unref()
-      child.stdout.unref()
-      child.stderr.unref()
-      resolveLock({
-        release: () => new Promise<void>(done => {
-          if (child.exitCode !== null || child.signalCode !== null) return done()
-          child.ref()
-          child.once('exit', () => done())
-          child.stdin.end()
-        }),
-      })
-    })
-    child.once('error', err => {
-      if (settled) return
-      settled = true
-      rejectLock(err)
-    })
-    child.once('exit', (code, sig) => {
-      if (settled) return
-      settled = true
-      if (code === 75) resolveLock(null)
-      else rejectLock(new Error(`flock failed (code=${code}, sig=${sig}): ${errBuf.trim()}`))
-    })
-  })
+  const fd = openSync(lockPath, 'a', 0o600)
+  const res = spawnSync('flock', ['-n', '-x', '-E', '75', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] })
+  if (res.error) {
+    closeSync(fd)
+    throw res.error
+  }
+  if (res.status === 75) {
+    closeSync(fd)
+    return null
+  }
+  if (res.status !== 0) {
+    closeSync(fd)
+    throw new Error(`flock failed (${res.status}): ${String(res.stderr ?? '').trim()}`)
+  }
+  let closed = false
+  return {
+    release: async () => {
+      if (closed) return
+      closed = true
+      try { closeSync(fd) } catch {}
+    },
+  }
 }
 
 export function pruneOldImages(target: string, imageRepo: string, runSh: ShFn, log: (msg: string) => void = console.log): string[] {
