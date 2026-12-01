@@ -386,6 +386,11 @@ export function computeSqlContextDigest(input: Parameters<typeof canonicalSqlPay
   return sha256Hex(canonicalSqlPayload(input))
 }
 
+export function computeUpstreamBaseDigest(rawUrl: unknown): string | undefined {
+  const base = normalizeServiceUpstreamBase(rawUrl)
+  return base ? sha256Hex(`upstream:${base}`) : undefined
+}
+
 // Strict RFC 9110 §8.8.3.2 / §13.1.1 linear strong entity-tag list scanner.
 function isRfc9110Etagc(c: number): boolean {
   return c === 0x21 || (c >= 0x23 && c <= 0x7e) || (c >= 0x80 && c <= 0xff)
@@ -851,6 +856,7 @@ export type InspectE1Input = {
   obj?: Record<string, unknown>
   parsedJson?: unknown
   structuredJsonParseFailed: boolean
+  upstreamBaseDigest?: string
   makeTargetDigest: (resourceId?: string) => string
 }
 
@@ -1084,6 +1090,7 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
     ...(sawFormActionsField && { formActions: emittedFormActions }),
     ...(sawFormActionsField && formActionsTotal > 32 && { formActionsTruncated: true }),
     ...(malformedE1Action && { malformedE1Action: true }),
+    ...(input.isWrite && input.upstreamBaseDigest && { upstreamBaseDigest: input.upstreamBaseDigest }),
     ...(input.isWrite && { targetDigest: input.makeTargetDigest(primaryForm) }),
   }
   return {
@@ -1774,6 +1781,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
             obj,
             parsedJson,
             structuredJsonParseFailed,
+            upstreamBaseDigest: serviceUpstreamBase ? computeUpstreamBaseDigest(serviceUpstreamBase) : undefined,
             makeTargetDigest: resourceId => makeTargetDigest(resourceId),
           })
           actions.push(e1Act)
