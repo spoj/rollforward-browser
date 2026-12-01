@@ -300,7 +300,7 @@ export function normalizeServiceUpstreamBase(rawUrl: unknown): string | undefine
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
   const u = URL.parse(rawUrl)
   if (!u) return undefined
-  return `${u.origin}${u.pathname.replace(/\/$/, '')}`
+  return `${u.origin}${u.pathname.replace(/\/+$/, '')}`
 }
 
 export function extractSharePointRestSubpath(decodedPath: string): string {
@@ -1346,6 +1346,226 @@ function isSafeCreateFolderRequest(url: URL, rec: Record<string, unknown>): bool
     }
   }
   return hasName && hasFolder
+}
+
+export type GraphqlOp = NonNullable<SafeRequestProjection['graphqlOp']>
+const MAX_GQL_OP_META = 16
+
+function isGqlNameStart(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95
+}
+
+function isGqlNameContinue(c: number): boolean {
+  return isGqlNameStart(c) || (c >= 48 && c <= 57)
+}
+
+function isGqlIgnored(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 44 || c === 0xfeff
+}
+
+export function classifyGraphqlQuery(
+  query: string,
+  operationName?: string,
+): { op: GraphqlOp; opNames: string[]; opKinds: string[] } {
+  const mixed = () => ({ op: 'mixed' as const, opNames: [] as string[], opKinds: [] as string[] })
+  const len = query.length
+  const opNames: string[] = []
+  const opKinds: string[] = []
+  let totalOps = 0
+  let firstKind: 'query' | 'mutation' | 'subscription' = 'query'
+  let matchedCount = 0
+  let matchedKind: 'query' | 'mutation' | 'subscription' = 'query'
+
+  let depth = 0
+  let pDepth = 0
+  let declKind: 'query' | 'mutation' | 'subscription' | 'fragment' | undefined
+  let declName: string | undefined
+  let expectName = false
+  let expectDirectiveName = false
+  let fragStage = 0
+
+  let i = 0
+  while (i < len) {
+    const c = query.charCodeAt(i)
+
+    // Comment (#... until newline/EOF) at any depth
+    if (c === 35) {
+      i++
+      while (i < len) {
+        const cc = query.charCodeAt(i)
+        if (cc === 10 || cc === 13) break
+        i++
+      }
+      continue
+    }
+
+    // String ("..." or """...""") at any depth
+    if (c === 34) {
+      if (depth === 0 && pDepth === 0) return mixed()
+      if (i + 2 < len && query.charCodeAt(i + 1) === 34 && query.charCodeAt(i + 2) === 34) {
+        i += 3
+        let closed = false
+        while (i < len) {
+          const cc = query.charCodeAt(i)
+          if (
+            cc === 92 &&
+            i + 3 < len &&
+            query.charCodeAt(i + 1) === 34 &&
+            query.charCodeAt(i + 2) === 34 &&
+            query.charCodeAt(i + 3) === 34
+          ) {
+            i += 4
+            continue
+          }
+          if (
+            cc === 34 &&
+            i + 2 < len &&
+            query.charCodeAt(i + 1) === 34 &&
+            query.charCodeAt(i + 2) === 34
+          ) {
+            i += 3
+            closed = true
+            break
+          }
+          i++
+        }
+        if (!closed) return mixed()
+        continue
+      }
+      i++
+      let closed = false
+      while (i < len) {
+        const cc = query.charCodeAt(i)
+        if (cc === 10 || cc === 13) return mixed()
+        if (cc === 92) {
+          if (i + 1 >= len) return mixed()
+          i += 2
+          continue
+        }
+        if (cc === 34) {
+          i++
+          closed = true
+          break
+        }
+        i++
+      }
+      if (!closed) return mixed()
+      continue
+    }
+
+    // Parentheses
+    if (c === 40) {
+      if (depth === 0 && pDepth === 0) {
+        if (declKind === undefined || expectDirectiveName || (declKind === 'fragment' && fragStage !== 3)) return mixed()
+        expectName = false
+      }
+      pDepth++
+      i++
+      continue
+    }
+    if (c === 41) {
+      if (pDepth === 0) return mixed()
+      pDepth--
+      i++
+      continue
+    }
+
+    if (pDepth > 0) {
+      i++
+      continue
+    }
+
+    if (c === 123) {
+      if (depth === 0) {
+        if (expectDirectiveName || (declKind === 'fragment' && fragStage !== 3)) return mixed()
+        if (declKind !== 'fragment') {
+          const kind: 'query' | 'mutation' | 'subscription' = declKind ?? 'query'
+          const name = declName
+          totalOps++
+          if (totalOps === 1) firstKind = kind
+          if (operationName && name === operationName) {
+            matchedCount++
+            matchedKind = kind
+          }
+          if (opNames.length < MAX_GQL_OP_META) {
+            opNames.push(name ?? '<anonymous>')
+            opKinds.push(kind)
+          }
+        }
+        declKind = undefined
+        declName = undefined
+        expectName = false
+        fragStage = 0
+      }
+      depth++
+      i++
+      continue
+    }
+    if (c === 125) {
+      if (depth === 0) return mixed()
+      depth--
+      i++
+      continue
+    }
+
+    if (depth > 0) {
+      i++
+      continue
+    }
+
+    if (isGqlIgnored(c)) {
+      i++
+      continue
+    }
+    if (c === 64) {
+      if (declKind === undefined || expectDirectiveName || (declKind === 'fragment' && fragStage !== 3)) return mixed()
+      expectName = false
+      expectDirectiveName = true
+      i++
+      continue
+    }
+    if (isGqlNameStart(c)) {
+      const start = i
+      i++
+      while (i < len && isGqlNameContinue(query.charCodeAt(i))) i++
+      const word = query.slice(start, i)
+      if (expectDirectiveName) {
+        expectDirectiveName = false
+      } else if (declKind === undefined) {
+        if (word === 'query' || word === 'mutation' || word === 'subscription') {
+          declKind = word
+          expectName = true
+        } else if (word === 'fragment') {
+          declKind = 'fragment'
+          expectName = false
+          fragStage = 0
+        } else {
+          return mixed()
+        }
+      } else if (declKind === 'fragment') {
+        if (fragStage === 0 && word !== 'on') fragStage = 1
+        else if (fragStage === 1 && word === 'on') fragStage = 2
+        else if (fragStage === 2) fragStage = 3
+        else return mixed()
+      } else if (expectName) {
+        declName = word
+        expectName = false
+      } else {
+        return mixed()
+      }
+      continue
+    }
+
+    return mixed()
+  }
+
+  if (depth !== 0 || pDepth !== 0 || declKind !== undefined || expectDirectiveName || totalOps === 0) {
+    return mixed()
+  }
+  if (operationName) {
+    return { op: matchedCount === 1 ? matchedKind : 'mixed', opNames, opKinds }
+  }
+  return { op: totalOps === 1 ? firstKind : 'mixed', opNames, opKinds }
 }
 
 export function extractSemantic(input: ExtractInput): ExtractOutput {

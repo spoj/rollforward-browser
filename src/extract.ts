@@ -7,10 +7,12 @@ import {
 } from './shared/redact.ts'
 import {
   MAX_PREFIX_BYTES,
+  classifyGraphqlQuery,
   extractSemanticWithBody,
   isPlainRecord,
   validateStructuralIdent,
   type Completeness,
+  type GraphqlOp,
   type SemanticAction,
 } from './shared/classify.ts'
 
@@ -22,6 +24,7 @@ export {
   SAFE_METHODS,
   canonicalSqlPayload,
   canonicalTargetPayload,
+  classifyGraphqlQuery,
   classifySqlStatement,
   computeSqlContextDigest,
   computeTargetDigest,
@@ -36,6 +39,7 @@ export {
   parseSemanticMethods,
   validateSharePointDeleteIds,
   type Completeness,
+  type GraphqlOp,
   type SafeRequestProjection as SharedSafeRequestProjection,
   type SemanticAction,
   type SemanticMethodInfo,
@@ -50,8 +54,6 @@ export type BodyOmittedReason =
   | 'encoded'
   | 'timeout'
   | 'policy-profile'
-
-export type GraphqlOp = 'query' | 'mutation' | 'subscription' | 'mixed' | 'persisted'
 
 export type DecompressResult = {
   ok: boolean
@@ -113,59 +115,6 @@ export function decompressPrefix(
   } catch {
     return { ok: false, buf: Buffer.alloc(0), decodeComplete: false, decode: 'error', truncated: false, reason: 'encoded' }
   }
-}
-
-const GQL_STRIP_RE = /"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\])*"|#[^\r\n]*/g
-const GQL_TOP_HEADER_RE = /\b(?:(fragment)\b|(query|mutation|subscription)(?:\s+([A-Za-z_]\w*))?)/g
-
-export function classifyGraphqlQuery(
-  query: string,
-  operationName?: string,
-): { op: GraphqlOp; opNames: string[]; opKinds: string[] } {
-  const stripped = query.replace(GQL_STRIP_RE, ' ')
-  const ops: Array<{ kind: 'query' | 'mutation' | 'subscription'; name?: string }> = []
-  let depth = 0
-  let pDepth = 0
-  let headerStart = 0
-
-  for (let i = 0; i < stripped.length; i++) {
-    const ch = stripped[i]
-    if (ch === '(') { pDepth++; continue }
-    if (ch === ')') { if (pDepth > 0) pDepth--; continue }
-    if (pDepth > 0) continue
-    if (ch === '{') {
-      if (depth === 0) {
-        const hdr = stripped.slice(headerStart, i)
-        let match: RegExpExecArray | null
-        let isFrag = false
-        let kind: 'query' | 'mutation' | 'subscription' = 'query'
-        let name: string | undefined
-        GQL_TOP_HEADER_RE.lastIndex = 0
-        while ((match = GQL_TOP_HEADER_RE.exec(hdr))) {
-          if (match[1]) { isFrag = true; break }
-          if (match[2]) {
-            kind = match[2] as 'query' | 'mutation' | 'subscription'
-            name = match[3]
-            break
-          }
-        }
-        if (!isFrag) ops.push({ kind, name })
-      }
-      depth++
-    } else if (ch === '}') {
-      if (depth > 0) depth--
-      if (depth === 0) headerStart = i + 1
-    }
-  }
-
-  const opNames = ops.map(o => o.name ?? '<anonymous>')
-  const opKinds = ops.map(o => o.kind)
-  if (ops.length === 0) return { op: 'mixed', opNames, opKinds }
-  if (operationName) {
-    const matches = ops.filter(o => o.name === operationName)
-    return { op: matches.length === 1 ? matches[0].kind : 'mixed', opNames, opKinds }
-  }
-  return { op: ops.length === 1 ? ops[0].kind : 'mixed', opNames, opKinds }
 }
 
 const SOAP_BODY_OPEN_RE = /<(?:[\w.-]+:)?Body(?:\s[^<>]*)?>/i
@@ -305,7 +254,10 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       if (
         lowerPath.includes('/graphql') ||
         (obj && (typeof obj.query === 'string' || (isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions))) ||
-        (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)))
+        (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && (
+          parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)) ||
+          parsedJson.some(item => isPlainRecord(item) && isPlainRecord(item.extensions) && 'persistedQuery' in item.extensions)
+        ))
       ) {
         const allItems = isJson && Array.isArray(parsedJson) ? parsedJson : obj ? [obj] : []
         const batchTruncated = allItems.length > 16

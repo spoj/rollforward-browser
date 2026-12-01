@@ -508,3 +508,42 @@ test('single-pass GraphQL/SOAP fallbacks preserve dupKeys, binary reqOmitted, an
   assert.equal(binSoap.actions[0].details?.soapAction, 'SubmitOrder')
   assert.equal(binSoap.actions[0].details?.bodyRootQName, undefined)
 })
+
+test('R6-5: browser GraphQL audit uses shared in-place scanner (linear on unterminated quotes, fail-closed on malformed docs)', () => {
+  const t0 = performance.now()
+  const unterminated = extractSemantic({
+    url: new URL('https://app.example/graphql'),
+    sanitizedPath: '/graphql',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({ query: 'query Q { a(x: "' + '\\"'.repeat(20_000) })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.ok(performance.now() - t0 < 200, 'browser GraphQL scanner must stay linear on unterminated escaped quotes')
+  assert.equal(unterminated.graphqlOp, 'mixed')
+
+  const malformed = extractSemantic({
+    url: new URL('https://app.example/graphql'),
+    sanitizedPath: '/graphql',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({ query: 'query Q { id' })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(malformed.graphqlOp, 'mixed')
+  assert.equal(malformed.actions[0].op, 'graphql:mixed')
+})
