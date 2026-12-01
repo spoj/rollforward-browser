@@ -1126,8 +1126,7 @@ function emptyPreparedBody(): PreparedExtractBody {
   }
 }
 
-export function hasJsonOrIndeterminatePrefix(buf: Buffer): boolean {
-  if (buf.length === 0) return false
+function skipBomAndJsonWs(buf: Buffer): number {
   let i = 0
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) i = 3
   while (i < buf.length) {
@@ -1136,9 +1135,34 @@ export function hasJsonOrIndeterminatePrefix(buf: Buffer): boolean {
       i++
       continue
     }
-    return b === 0x7b || b === 0x5b
+    break
   }
-  return true
+  return i
+}
+
+export function hasJsonOrIndeterminatePrefix(buf: Buffer): boolean {
+  if (buf.length === 0) return false
+  const i = skipBomAndJsonWs(buf)
+  if (i >= buf.length) return true
+  const b = buf[i]
+  return b === 0x7b || b === 0x5b
+}
+
+export function hasDeclaredJsonValuePrefix(buf: Buffer): boolean {
+  if (buf.length === 0) return false
+  const i = skipBomAndJsonWs(buf)
+  if (i >= buf.length) return true
+  const b = buf[i]
+  if (b === 0x7b || b === 0x5b || b === 0x22 || b === 0x2d || (b >= 0x30 && b <= 0x39)) return true
+  const rest = buf.subarray(i, Math.min(buf.length, i + 5)).toString('ascii')
+  return (
+    'true'.startsWith(rest) ||
+    'false'.startsWith(rest) ||
+    'null'.startsWith(rest) ||
+    rest.startsWith('true') ||
+    rest.startsWith('false') ||
+    rest.startsWith('null')
+  )
 }
 
 export function prepareExtractBody(
@@ -1154,11 +1178,33 @@ export function prepareExtractBody(
   let isBinary = false
   let binaryReason: PreparedExtractBody['binaryReason']
   let decodedText: string | undefined
+  let parsedJson: unknown
+  let isJson = false
+  let dupKeys = false
+  let structuredJsonParseFailed = false
   if (hasBody) {
+    const startIdx = skipBomAndJsonWs(rawBuf)
+    const startsWithJsonContainer = startIdx < rawBuf.length && (rawBuf[startIdx] === 0x7b || rawBuf[startIdx] === 0x5b)
     if (isBinaryContentType(reqType) || hasBinaryMagic(rawBuf)) {
-      isBinary = true
-      binaryReason = reqType === 'multipart/form-data' ? 'multipart' : 'binary'
-      reasons.push(binaryReason)
+      if (bodyComplete && reqType !== 'multipart/form-data' && !hasBinaryMagic(rawBuf) && startsWithJsonContainer) {
+        const text = decodeUtf8Prefix(rawBuf, false)
+        const parsed = text !== null ? parseJsonSafe(text) : undefined
+        if (parsed?.ok) {
+          decodedText = text!
+          isJson = true
+          parsedJson = parsed.value
+          dupKeys = parsed.dupKeys
+          if (dupKeys) reasons.push('dupKeys')
+        } else {
+          isBinary = true
+          binaryReason = 'binary'
+          reasons.push('binary')
+        }
+      } else {
+        isBinary = true
+        binaryReason = reqType === 'multipart/form-data' ? 'multipart' : 'binary'
+        reasons.push(binaryReason)
+      }
     } else {
       const text = decodeUtf8Prefix(rawBuf, !bodyComplete)
       if (text === null) {
@@ -1171,11 +1217,7 @@ export function prepareExtractBody(
     }
   }
 
-  let parsedJson: unknown
-  let isJson = false
-  let dupKeys = false
-  let structuredJsonParseFailed = false
-  if (decodedText !== undefined) {
+  if (!isJson && decodedText !== undefined) {
     const trimmed = decodedText.trimStart()
     const looksJson = reqType === 'application/json' || Boolean(reqType?.endsWith('+json')) || trimmed.startsWith('{') || trimmed.startsWith('[')
     const parsed = parseJsonSafe(decodedText)

@@ -576,4 +576,43 @@ test('R6-5: browser GraphQL audit uses shared in-place scanner (linear on unterm
     assert.equal(res.actions[0].op, 'graphql:mixed', label)
     assert.equal(res.actions[0].coverage, 'unknown', label)
   }
+
+  // R8-8: DELETE /graphql must remain rest:DELETE (never preempted by graphql:mixed)
+  const delGql = extractSemantic({
+    url: new URL('https://app.example/graphql'),
+    sanitizedPath: '/graphql',
+    method: 'DELETE',
+    effectiveMethod: 'DELETE',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: undefined,
+    decodedBuf: Buffer.alloc(0),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(delGql.graphqlOp, undefined)
+  assert.equal(delGql.actions[0].family, 'rest')
+  assert.equal(delGql.actions[0].op, 'rest:DELETE')
+
+  // R8-1: complete JSON object labeled application/octet-stream still parses persistedQuery
+  const octetGql = extractSemantic({
+    url: new URL('https://app.example/custom'),
+    sanitizedPath: '/custom',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.from(JSON.stringify({ extensions: { persistedQuery: { version: 1, sha256Hash: 'abc' } } })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(octetGql.graphqlOp, 'persisted')
+  assert.equal(octetGql.actions[0].op, 'graphql:persisted')
 })

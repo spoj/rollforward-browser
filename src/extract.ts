@@ -251,14 +251,16 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       const { decodedText, isJson, parsedJson, obj } = body
       const decodedGqlPath = decodePathSegmentsStrict(input.url.pathname).decodedPath
 
-      // 1. GraphQL
+      // 1. GraphQL (never preempt wire or effective DELETE so DELETE reaches http_delete approval)
       if (
-        /(?:^|\/)graphql(?:\/|$)/i.test(decodedGqlPath) ||
+        input.method !== 'DELETE' &&
+        input.effectiveMethod !== 'DELETE' &&
+        (/(?:^|\/)graphql(?:\/|$)/i.test(decodedGqlPath) ||
         (obj && (typeof obj.query === 'string' || (isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions))) ||
         (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && (
           parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)) ||
           parsedJson.some(item => isPlainRecord(item) && isPlainRecord(item.extensions) && 'persistedQuery' in item.extensions)
-        ))
+        )))
       ) {
         const allItems = isJson && Array.isArray(parsedJson) ? parsedJson : obj ? [obj] : []
         const batchTruncated = allItems.length > 16
