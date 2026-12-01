@@ -153,8 +153,17 @@ test('A2-01, A2-06, A2-09, A2-10: state validation, soft/hard drain window, 16Mi
   assert.equal(openedLarge.status, 201, 'POST /sessions must accept >2 MiB body (up to 16 MiB)')
   const { id } = openedLarge.body
 
-  const sendOversized = (method: string, p: string, payload: string) => new Promise<number>((resolve, reject) => {
+  const sendOversized = (method: string, p: string, payload: string) => raceTimeout(new Promise<number>((resolve, reject) => {
     const buf = Buffer.from(payload)
+    let gotResponse = false
+    let settled = false
+    let offset = 0
+    const chunkSize = 64 * 1024
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
     const req = http.request({
       host: '127.0.0.1',
       port: srvPort,
@@ -162,16 +171,35 @@ test('A2-01, A2-06, A2-09, A2-10: state validation, soft/hard drain window, 16Mi
       path: p,
       headers: { ...auth, 'content-type': 'application/json', 'content-length': String(buf.length) },
     }, res => {
+      gotResponse = true
+      const status = res.statusCode!
       res.resume()
-      res.on('end', () => resolve(res.statusCode!))
+      res.on('end', () => finish(() => resolve(status)))
+      res.on('close', () => finish(() => resolve(status)))
+      res.on('error', () => finish(() => resolve(status)))
     })
     req.on('error', err => {
-      // Server sends 413 + Connection: close immediately on oversized Content-Length before body finishes writing.
-      if ((err as NodeJS.ErrnoException).code === 'EPIPE' || (err as NodeJS.ErrnoException).code === 'ECONNRESET') return
-      reject(err)
+      if (gotResponse) return
+      finish(() => reject(err))
     })
-    req.end(buf)
-  })
+    req.flushHeaders()
+    const pump = () => {
+      if (gotResponse || settled || req.destroyed) return
+      if (offset >= buf.length) {
+        req.end()
+        return
+      }
+      const next = buf.subarray(offset, Math.min(offset + chunkSize, buf.length))
+      offset += next.length
+      if (req.write(next)) {
+        setTimeout(pump, 10)
+      } else {
+        req.once('drain', () => setTimeout(pump, 10))
+      }
+    }
+    // Give the server a beat to early-reject oversized Content-Length before streaming megabytes into a closing socket.
+    setTimeout(pump, 20)
+  }), 15_000, `sendOversized ${method} ${p} timed out`)
 
   assert.equal(await sendOversized('PUT', `/sessions/${id}/hosts`, JSON.stringify({ hosts: ['a.example'], pad: over2MiB })), 413, 'PUT /hosts must remain capped at 2 MiB')
 
@@ -183,7 +211,14 @@ test('A2-01, A2-06, A2-09, A2-10: state validation, soft/hard drain window, 16Mi
   assert.equal((await api('GET', `/sessions/${id}/files/tmp/atomic.txt`)).body.toString(), 'ORIGINAL-DATA')
 
   // Chunked upload exceeding 32 KiB returns 413 without truncating or corrupting /tmp/atomic.txt
-  const chunked413 = await new Promise<number>(resolve => {
+  const chunked413 = await raceTimeout(new Promise<number>((resolve, reject) => {
+    let gotResponse = false
+    let settled = false
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
     const req = http.request({
       host: '127.0.0.1',
       port: srvPort,
@@ -191,14 +226,34 @@ test('A2-01, A2-06, A2-09, A2-10: state validation, soft/hard drain window, 16Mi
       path: `/sessions/${id}/files/tmp/atomic.txt`,
       headers: { ...auth, 'transfer-encoding': 'chunked' },
     }, res => {
+      gotResponse = true
+      const status = res.statusCode!
       res.resume()
-      res.on('end', () => resolve(res.statusCode!))
+      res.on('end', () => finish(() => resolve(status)))
+      res.on('close', () => finish(() => resolve(status)))
+      res.on('error', () => finish(() => resolve(status)))
     })
-    req.on('error', () => {})
-    req.write(Buffer.alloc(20_000, 0x41))
-    req.write(Buffer.alloc(20_000, 0x42))
-    req.end()
-  })
+    req.on('error', err => {
+      if (gotResponse) return
+      finish(() => reject(err))
+    })
+    const chunks = [Buffer.alloc(20_000, 0x41), Buffer.alloc(20_000, 0x42)]
+    let i = 0
+    const pump = () => {
+      if (gotResponse || settled || req.destroyed) return
+      if (i >= chunks.length) {
+        req.end()
+        return
+      }
+      const chunk = chunks[i++]
+      if (req.write(chunk)) {
+        setTimeout(pump, 20)
+      } else {
+        req.once('drain', () => setTimeout(pump, 20))
+      }
+    }
+    pump()
+  }), 15_000, 'chunked413 timed out')
   assert.equal(chunked413, 413)
   assert.equal((await api('GET', `/sessions/${id}/files/tmp/atomic.txt`)).body.toString(), 'ORIGINAL-DATA', 'chunked 413 must preserve existing file')
 
