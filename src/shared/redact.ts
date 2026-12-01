@@ -485,6 +485,59 @@ export function sanitizeQueryString(rawSearch: string): string {
   return '?' + parts.join('&')
 }
 
+export function redactQuerySecrets(rawSearch: string, depth = 0): string {
+  if (!rawSearch || rawSearch === '?') return rawSearch
+  const parts: string[] = []
+  for (const p of pairs(rawSearch)) {
+    if (!p.raw) {
+      parts.push('')
+      continue
+    }
+    if (!p.hasEq) {
+      if (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key) || isHighEntropyPathToken(p.key)) parts.push(REDACTED)
+      else parts.push(p.rawKey)
+      continue
+    }
+    const outK = (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key) || isHighEntropyPathToken(p.key))
+      ? REDACTED
+      : p.rawKey
+    const nestedUrlSecret =
+      depth < 2 &&
+      /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) &&
+      redactAuditTarget(p.val, depth + 1) !== p.val
+    if (isSensitiveKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal) || isHighEntropyPathToken(p.val) || nestedUrlSecret) {
+      parts.push(`${outK}=${REDACTED}`)
+    } else {
+      parts.push(`${outK}=${p.rawVal}`)
+    }
+  }
+  return '?' + parts.join('&')
+}
+
+export function redactAuditTarget(raw: string, depth = 0): string {
+  const hashIdx = raw.indexOf('#')
+  const noFrag = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw
+  const qIdx = noFrag.indexOf('?')
+  const rawPrefix = qIdx >= 0 ? noFrag.slice(0, qIdx) : noFrag
+  const rawSearch = qIdx >= 0 ? noFrag.slice(qIdx) : ''
+  let cleanPrefix: string
+  const schemeMatch = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.exec(rawPrefix)
+  if (schemeMatch) {
+    const proto = schemeMatch[0]
+    const rest = rawPrefix.slice(proto.length)
+    const slashIdx = rest.search(/[\/\\]/)
+    const rawAuth = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest
+    const rawPath = slashIdx >= 0 ? rest.slice(slashIdx) : ''
+    const atIdx = rawAuth.lastIndexOf('@')
+    const cleanAuth = scrubText(atIdx >= 0 ? rawAuth.slice(atIdx + 1) : rawAuth).text
+    cleanPrefix = proto + cleanAuth + (rawPath ? sanitizePath(rawPath) : '')
+  } else {
+    cleanPrefix = sanitizePath(rawPrefix)
+  }
+  const cleanSearch = rawSearch ? redactQuerySecrets(rawSearch, depth) : ''
+  return `${cleanPrefix}${cleanSearch}`
+}
+
 export function sanitizeUrl(
   raw: string | URL,
   opts?: { maxLen?: number },

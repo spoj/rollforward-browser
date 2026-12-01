@@ -1830,6 +1830,23 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           coverage: defaultCov,
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
+      } else if (
+        input.isWrite &&
+        (eff === 'DELETE' || input.method === 'DELETE' || lastSeg === 'permanentdelete') &&
+        (segCollections.includes('drives') || segCollections.includes('drive') || segCollections.includes('items') || segCollections.includes('shares') || segCollections.includes('messages') || segCollections.includes('mailfolders'))
+      ) {
+        actions.push({
+          family: 'graph',
+          op: 'graph:file_delete',
+          resource: input.sanitizedPath,
+          details: {
+            hasIfMatch,
+            targetDigest: makeTargetDigest(),
+            permanentDelete: lastSeg === 'permanentdelete' ? true : undefined,
+          },
+          coverage: defaultCov,
+        })
+        extractStatus = fullyIntact ? 'complete' : 'partial'
       } else if (input.isWrite && eff === 'POST' && lastSeg === 'createuploadsession') {
         actions.push({
           family: 'graph',
@@ -1932,23 +1949,6 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           coverage: isBinary || input.transport === 'truncated' ? 'complete' : defaultCov,
         })
         extractStatus = 'complete'
-      } else if (
-        input.isWrite &&
-        (eff === 'DELETE' || input.method === 'DELETE' || lastSeg === 'permanentdelete') &&
-        (segCollections.includes('drives') || segCollections.includes('drive') || segCollections.includes('items') || segCollections.includes('shares') || segCollections.includes('messages') || segCollections.includes('mailfolders'))
-      ) {
-        actions.push({
-          family: 'graph',
-          op: 'graph:file_delete',
-          resource: input.sanitizedPath,
-          details: {
-            hasIfMatch,
-            targetDigest: makeTargetDigest(),
-            permanentDelete: lastSeg === 'permanentdelete' ? true : undefined,
-          },
-          coverage: defaultCov,
-        })
-        extractStatus = fullyIntact ? 'complete' : 'partial'
       } else if (input.isWrite) {
         actions.push({
           family: 'graph',
