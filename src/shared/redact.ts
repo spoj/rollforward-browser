@@ -18,6 +18,8 @@ const UNAMBIGUOUS_TOKENS = new Set([
   'cookie', 'cookies', 'credential', 'credentials', 'bearer', 'jwt', 'assertion',
   'saml', 'xsrf', 'csrf', 'otp', 'mfa', 'totp', 'cvv', 'cvc', 'ssn', 'iban',
   'oauth', 'jasserver',
+  'apikey', 'apisecret', 'apitoken', 'accesstoken', 'refreshtoken', 'idtoken',
+  'clientsecret', 'sessionid', 'authtoken',
 ])
 const SENSITIVE_CONTAINERS = new Set(['credentials', 'cookies', 'tokens', 'secrets'])
 
@@ -437,6 +439,7 @@ export function truncateUtf8HeadTail(str: string, maxBytes: number, headBytes?: 
 }
 
 const HEX_RE = /^[0-9a-f]{32,}$/i
+const GRAPH_SHARE_TOKEN_RE = /^u![A-Za-z0-9+/=_-]{12,}$/
 
 const isHighEntropyPathToken = (s: string): boolean => {
   if (s.length < 24 || UUID_RE.test(s) || ISO_DATE_RE.test(s) || !BASE64_HEX_RE.test(s)) return false
@@ -448,7 +451,7 @@ export function sanitizePath(pathname: string): string {
   return pathname.split('/').map(seg => {
     if (!seg || seg === REDACTED_SEG || seg === REDACTED) return seg
     const dec = safeDecodeURIComponent(seg)
-    if (isSensitiveValue(dec) || isHighEntropyPathToken(dec)) return REDACTED_SEG
+    if (GRAPH_SHARE_TOKEN_RE.test(dec) || isSensitiveValue(dec) || isHighEntropyPathToken(dec)) return REDACTED_SEG
     if (dec.includes('[REDACTED')) {
       const stripped = dec.replace(/\[REDACTED(?::seg)?\]/g, '').replace(/^[_-]+|[_-]+$/g, '')
       if (isHighEntropyPathToken(stripped)) return REDACTED_SEG
@@ -503,7 +506,7 @@ export function redactQuerySecrets(rawSearch: string, depth = 0): string {
       : p.rawKey
     const nestedUrlSecret =
       depth < 2 &&
-      /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) &&
+      (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) || p.val.includes('?') || p.val.startsWith('/')) &&
       redactAuditTarget(p.val, depth + 1) !== p.val
     if (isSensitiveKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal) || isHighEntropyPathToken(p.val) || nestedUrlSecret) {
       parts.push(`${outK}=${REDACTED}`)
