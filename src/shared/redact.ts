@@ -19,7 +19,8 @@ const UNAMBIGUOUS_TOKENS = new Set([
   'saml', 'xsrf', 'csrf', 'otp', 'mfa', 'totp', 'cvv', 'cvc', 'ssn', 'iban',
   'oauth', 'jasserver',
   'apikey', 'apisecret', 'apitoken', 'accesstoken', 'refreshtoken', 'idtoken',
-  'clientsecret', 'sessionid', 'authtoken',
+  'clientsecret', 'sessionid', 'authtoken', 'authkey', 'tempauth', 'accesskey',
+  'secretkey', 'privatekey', 'signingkey',
 ])
 const SENSITIVE_CONTAINERS = new Set(['credentials', 'cookies', 'tokens', 'secrets'])
 
@@ -439,7 +440,7 @@ export function truncateUtf8HeadTail(str: string, maxBytes: number, headBytes?: 
 }
 
 const HEX_RE = /^[0-9a-f]{32,}$/i
-const GRAPH_SHARE_TOKEN_RE = /^u![A-Za-z0-9+/=_-]{12,}$/
+const GRAPH_SHARE_TOKEN_RE = /(?:^|['"(])u![A-Za-z0-9+/=_-]{12,}/
 
 const isHighEntropyPathToken = (s: string): boolean => {
   if (s.length < 24 || UUID_RE.test(s) || ISO_DATE_RE.test(s) || !BASE64_HEX_RE.test(s)) return false
@@ -504,10 +505,11 @@ export function redactQuerySecrets(rawSearch: string, depth = 0): string {
     const outK = (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key) || isHighEntropyPathToken(p.key))
       ? REDACTED
       : p.rawKey
+    const isNestedUrlLike =
+      /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) || p.val.includes('?') || p.val.startsWith('/')
     const nestedUrlSecret =
-      depth < 2 &&
-      (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) || p.val.includes('?') || p.val.startsWith('/')) &&
-      redactAuditTarget(p.val, depth + 1) !== p.val
+      isNestedUrlLike &&
+      (depth >= 2 || redactAuditTarget(p.val, depth + 1) !== p.val)
     if (isSensitiveKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal) || isHighEntropyPathToken(p.val) || nestedUrlSecret) {
       parts.push(`${outK}=${REDACTED}`)
     } else {
