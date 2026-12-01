@@ -546,4 +546,34 @@ test('R6-5: browser GraphQL audit uses shared in-place scanner (linear on unterm
   })
   assert.equal(malformed.graphqlOp, 'mixed')
   assert.equal(malformed.actions[0].op, 'graphql:mixed')
+
+  // R7-8 / Neon-2: non-JSON, empty-array, scalar, malformed JSON, and percent-encoded /graphql POSTs must emit a graphql:mixed action (never actions: [])
+  for (const [label, path, reqType, raw] of [
+    ['raw application/graphql', '/graphql', 'application/graphql', 'mutation { deleteAllUsers }'],
+    ['percent-encoded /%67raphql', '/%67raphql', 'application/graphql', 'mutation { deleteAllUsers }'],
+    ['empty JSON array', '/graphql', 'application/json', '[]'],
+    ['JSON scalar', '/graphql', 'application/json', '123'],
+    ['malformed JSON', '/graphql', 'application/json', '{"query":'],
+  ] as const) {
+    const res = extractSemantic({
+      url: new URL(`https://app.example${path}`),
+      sanitizedPath: path,
+      method: 'POST',
+      effectiveMethod: 'POST',
+      kind: 'http',
+      rawHeaders: {},
+      reqType,
+      decodedBuf: Buffer.from(raw),
+      bodyComplete: true,
+      transport: 'complete',
+      isWrite: true,
+      isAuth: false,
+      isLive: false,
+    })
+    assert.equal(res.graphqlOp, 'mixed', label)
+    assert.equal(res.actions.length, 1, label)
+    assert.equal(res.actions[0].family, 'graphql', label)
+    assert.equal(res.actions[0].op, 'graphql:mixed', label)
+    assert.equal(res.actions[0].coverage, 'unknown', label)
+  }
 })

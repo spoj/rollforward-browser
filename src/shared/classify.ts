@@ -1126,6 +1126,21 @@ function emptyPreparedBody(): PreparedExtractBody {
   }
 }
 
+export function hasJsonOrIndeterminatePrefix(buf: Buffer): boolean {
+  if (buf.length === 0) return false
+  let i = 0
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) i = 3
+  while (i < buf.length) {
+    const b = buf[i]
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) {
+      i++
+      continue
+    }
+    return b === 0x7b || b === 0x5b
+  }
+  return true
+}
+
 export function prepareExtractBody(
   rawBuf: Buffer,
   reqType: string | undefined,
@@ -1133,6 +1148,9 @@ export function prepareExtractBody(
 ): PreparedExtractBody {
   const hasBody = rawBuf.length > 0
   const reasons: string[] = []
+  if (hasBody && !bodyComplete && hasJsonOrIndeterminatePrefix(rawBuf)) {
+    reasons.push('json-like-prefix')
+  }
   let isBinary = false
   let binaryReason: PreparedExtractBody['binaryReason']
   let decodedText: string | undefined

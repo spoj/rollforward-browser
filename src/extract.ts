@@ -8,6 +8,7 @@ import {
 import {
   MAX_PREFIX_BYTES,
   classifyGraphqlQuery,
+  decodePathSegmentsStrict,
   extractSemanticWithBody,
   isPlainRecord,
   validateStructuralIdent,
@@ -248,11 +249,11 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     // Browser-only classifiers run only when shared fell through to generic REST or empty actions.
     if (genericFallback && !omitBody) {
       const { decodedText, isJson, parsedJson, obj } = body
-      const lowerPath = input.url.pathname.toLowerCase()
+      const decodedGqlPath = decodePathSegmentsStrict(input.url.pathname).decodedPath
 
       // 1. GraphQL
       if (
-        lowerPath.includes('/graphql') ||
+        /(?:^|\/)graphql(?:\/|$)/i.test(decodedGqlPath) ||
         (obj && (typeof obj.query === 'string' || (isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions))) ||
         (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && (
           parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)) ||
@@ -324,8 +325,10 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
           }
         }
 
-        actions = gqlActions
         if (opsSeen.length === 0) {
+          if (input.isWrite) {
+            gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: input.sanitizedPath, coverage: 'unknown' })
+          }
           graphqlOp = 'mixed'
           extractStatus = 'opaque'
         } else if (opsSeen.includes('persisted')) {
@@ -344,6 +347,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
           graphqlOp = 'mixed'
           extractStatus = 'partial'
         }
+        actions = gqlActions
       }
 
       // 2. SOAP
