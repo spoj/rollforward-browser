@@ -213,11 +213,24 @@ export function decodeUtf8Prefix(buf: Buffer, truncated: boolean): string | null
   return null
 }
 
+export function encodeGraphPathPart(s: string): string {
+  return encodeURIComponent(s).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gi, m => decodeURIComponent(m))
+}
+
 export function canonicalizeTargetPath(rawPathname: string, foldGraphVersion = false): string {
   let p = rawPathname.trim()
   if (!p.startsWith('/')) p = '/' + p
   if (foldGraphVersion) {
     p = p.replace(/^\/(v1\.0|beta)(?=\/|$)/i, (_, v: string) => `/${v.toLowerCase()}`)
+    const m = /^\/(v1\.0|beta)\/(.*)$/.exec(p)
+    if (m) {
+      const [, ver, rest] = m
+      try {
+        p = `/${ver}/${rest.split('/').map(seg => encodeGraphPathPart(decodeURIComponent(seg))).join('/')}`
+      } catch {
+        // leave uncanonicalized on malformed percent-encoding (caught by decodePathSegmentsStrict)
+      }
+    }
   }
   return p
 }
@@ -1134,6 +1147,103 @@ export type ExtractSemanticDetailed = {
   genericFallback: boolean
 }
 
+function isMailMessageChild(cols: string[]): boolean {
+  // Matches: (me | users/<id>) (/mailfolders/<id> (/childfolders/<id>)*)? /messages/<id> / <tail>
+  if (cols.length < 4) return false
+  let i = 0
+  if (cols[0] === 'me') i = 1
+  else if (cols[0] === 'users' && cols.length >= 5) i = 2
+  else return false
+  if (cols[i] === 'mailfolders') {
+    i += 2
+    while (i < cols.length - 3 && cols[i] === 'childfolders') i += 2
+  }
+  return i === cols.length - 3 && cols[i] === 'messages'
+}
+
+function hasCaseInsensitiveDupKeys(rec: Record<string, unknown>): boolean {
+  const seen = new Set<string>()
+  for (const k of Object.keys(rec)) {
+    const lk = k.toLowerCase()
+    if (seen.has(lk)) return true
+    seen.add(lk)
+  }
+  return false
+}
+
+function containsReferenceAttachment(val: unknown, depth = 0): boolean {
+  if (depth > 8 || !val || typeof val !== 'object') return false
+  if (Array.isArray(val)) return val.some(item => containsReferenceAttachment(item, depth + 1))
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (k.toLowerCase() === '@odata.type' && typeof v === 'string' && v.toLowerCase().includes('referenceattachment')) return true
+    if (v && typeof v === 'object' && containsReferenceAttachment(v, depth + 1)) return true
+  }
+  return false
+}
+
+function getAllowedMailAttachmentType(rec: Record<string, unknown>): 'fileAttachment' | 'itemAttachment' | undefined {
+  if (hasCaseInsensitiveDupKeys(rec)) return undefined
+  let raw: unknown
+  for (const [k, v] of Object.entries(rec)) {
+    if (k.toLowerCase() === '@odata.type') {
+      raw = v
+      break
+    }
+  }
+  if (typeof raw !== 'string') return undefined
+  const norm = raw.trim().toLowerCase().replace(/^#/, '')
+  if (norm === 'microsoft.graph.fileattachment') return 'fileAttachment'
+  if (norm === 'microsoft.graph.itemattachment') {
+    if (containsReferenceAttachment(rec)) return undefined
+    return 'itemAttachment'
+  }
+  return undefined
+}
+
+const CREATE_FOLDER_ALLOWED_KEYS = new Set(['name', 'folder', '@microsoft.graph.conflictbehavior'])
+const SAFE_CONFLICT_BEHAVIORS = new Set(['fail', 'rename'])
+
+function isDriveChildrenPath(segDecoded: string[], segCollections: string[]): boolean {
+  if (segDecoded.at(-1) !== 'children') return false
+  if (segCollections.includes('lists') || segCollections.includes('listitem')) return false
+  const top = segCollections[0]
+  let drivePrefix = false
+  if (top === 'drives' && segCollections.length >= 4) drivePrefix = true
+  else if (top === 'shares' && segCollections.length >= 4) drivePrefix = true
+  else if (top === 'me' && segCollections[1] === 'drive' && segCollections.length >= 4) drivePrefix = true
+  else if ((top === 'users' || top === 'sites') && segCollections[1] && segCollections[2] === 'drive' && segCollections.length >= 5) drivePrefix = true
+  else if (top === 'sites' && segCollections[1] && segCollections[2] === 'drives' && segCollections[3] && segCollections.length >= 6) drivePrefix = true
+  if (!drivePrefix) return false
+  const prev = segCollections.at(-2) ?? ''
+  const prev2 = segCollections.at(-3) ?? ''
+  return prev === 'root' || prev === 'driveitem' || prev2 === 'items' || prev.endsWith(':')
+}
+
+function isSafeCreateFolderRequest(url: URL, rec: Record<string, unknown>): boolean {
+  for (const [k, v] of url.searchParams.entries()) {
+    if (k.toLowerCase().includes('conflictbehavior')) {
+      if (!SAFE_CONFLICT_BEHAVIORS.has(v.trim().toLowerCase())) return false
+    }
+  }
+  if (hasCaseInsensitiveDupKeys(rec)) return false
+  let hasName = false
+  let hasFolder = false
+  for (const [k, v] of Object.entries(rec)) {
+    const lk = k.toLowerCase()
+    if (!CREATE_FOLDER_ALLOWED_KEYS.has(lk)) return false
+    if (lk === 'name') {
+      if (typeof v !== 'string' || !v.trim()) return false
+      hasName = true
+    } else if (lk === 'folder') {
+      if (!isPlainRecord(v)) return false
+      hasFolder = true
+    } else if (lk === '@microsoft.graph.conflictbehavior') {
+      if (typeof v !== 'string' || !SAFE_CONFLICT_BEHAVIORS.has(v.trim().toLowerCase())) return false
+    }
+  }
+  return hasName && hasFolder
+}
+
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   return extractSemanticWithBody(input).output
 }
@@ -1297,11 +1407,11 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
       }
     } else if (isGraph) {
       const segs = lowerPath.replace(/^\/(?:v1\.0|beta)\//, '').split('/').filter(Boolean)
-      const segCollections = segs.map(s => {
-        let dec = s
-        try { dec = decodeURIComponent(s) } catch {}
-        return dec.toLowerCase().replace(/\(.*$/, '')
+      const segDecoded = segs.map(s => {
+        try { return decodeURIComponent(s).toLowerCase() } catch { return s.toLowerCase() }
       })
+      const segCollections = segDecoded.map(dec => dec.replace(/\(.*$/, ''))
+      const rawLastSeg = segDecoded.at(-1) ?? ''
       const lastSeg = (segCollections.at(-1) ?? '').split('.').pop() ?? ''
       const hasIfMatch = hasStrongIfMatch(input.rawHeaders)
       const eff = input.effectiveMethod
@@ -1341,7 +1451,48 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           coverage: defaultCov,
         })
         extractStatus = fullyIntact ? 'complete' : 'partial'
-      } else if (input.isWrite && eff === 'POST' && lastSeg === 'messages') {
+      } else if (
+        input.isWrite &&
+        eff === 'POST' &&
+        rawLastSeg === 'attachments' &&
+        isMailMessageChild(segCollections) &&
+        fullyIntact &&
+        !structuredJsonParseFailed &&
+        !dupKeys &&
+        obj &&
+        getAllowedMailAttachmentType(obj) !== undefined
+      ) {
+        actions.push({
+          family: 'graph',
+          op: 'graph:mail_attachment',
+          resource: input.sanitizedPath,
+          details: { attachmentType: getAllowedMailAttachmentType(obj), targetDigest: makeTargetDigest() },
+          coverage: defaultCov,
+        })
+        extractStatus = 'complete'
+      } else if (
+        input.isWrite &&
+        eff === 'POST' &&
+        isDriveChildrenPath(segDecoded, segCollections) &&
+        fullyIntact &&
+        !structuredJsonParseFailed &&
+        !dupKeys &&
+        obj &&
+        isSafeCreateFolderRequest(input.url, obj)
+      ) {
+        actions.push({
+          family: 'graph',
+          op: 'graph:create_folder',
+          resource: input.sanitizedPath,
+          details: { targetDigest: makeTargetDigest() },
+          coverage: defaultCov,
+        })
+        extractStatus = 'complete'
+      } else if (
+        input.isWrite &&
+        eff === 'POST' &&
+        (lastSeg === 'messages' || (['createreply', 'createreplyall', 'createforward'].includes(lastSeg) && isMailMessageChild(segCollections)))
+      ) {
         actions.push({
           family: 'graph',
           op: 'graph:draft',
