@@ -296,6 +296,13 @@ export function validateSharePointDeleteIds(
   return { ok: true, ids, bodySelector: JSON.stringify({ op: 'deletebyids', ids }) }
 }
 
+export function normalizeServiceUpstreamBase(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
+  const u = URL.parse(rawUrl)
+  if (!u) return undefined
+  return `${u.origin}${u.pathname.replace(/\/$/, '')}`
+}
+
 export function extractSharePointRestSubpath(decodedPath: string): string {
   const lower = decodedPath.toLowerCase()
   const apiIdx = lower.indexOf('/_api/')
@@ -739,7 +746,8 @@ function keyedCI(obj: Record<string, unknown>, lowerKey: string): unknown[] {
   return out
 }
 
-const E1_ENDPOINTS = new Set(['formservice', 'batchformservice', 'appstack', 'dataservice', 'orchestrator', 'file', 'tokenrequest', 'discover', 'defaultconfig'])
+const E1_STRUCTURED_ENDPOINTS = new Set(['formservice', 'batchformservice', 'appstack', 'dataservice'])
+const E1_META_ENDPOINTS = new Set(['tokenrequest', 'discover', 'defaultconfig'])
 const STRUCT_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/
 const E1_CONTROL_ID_RE = /^[A-Za-z0-9_.-]{1,32}$/
 const E1_ACTION_RE = /^[A-Za-z][A-Za-z0-9_-]{0,23}$/
@@ -896,13 +904,22 @@ export function inspectE1Payload(input: InspectE1Input): SemanticAction {
     }
     const uniqueUnitForms = [...new Set(unitFormNames)]
     const uniqueUnitOids = [...new Set(unitFormOids)]
-    if (uniqueUnitForms.length > 1 || uniqueUnitOids.length > 1) malformedE1Action = true
-    const unitForm =
-      uniqueUnitForms.length === 1
-        ? uniqueUnitForms[0]
-        : uniqueUnitForms.length === 0 && uniqueUnitOids.length === 1
-          ? uniqueUnitOids[0]
-          : undefined
+    let unitForm: string | undefined
+    if (uniqueUnitForms.length > 1 || uniqueUnitOids.length > 1) {
+      malformedE1Action = true
+    } else if (uniqueUnitForms.length === 1 && uniqueUnitOids.length === 1) {
+      const f = uniqueUnitForms[0]
+      const oid = uniqueUnitOids[0]
+      if (f === oid || f.endsWith(`_${oid}`)) {
+        unitForm = f
+      } else {
+        malformedE1Action = true
+      }
+    } else if (uniqueUnitForms.length === 1) {
+      unitForm = uniqueUnitForms[0]
+    } else if (uniqueUnitOids.length === 1) {
+      unitForm = uniqueUnitOids[0]
+    }
     if (unitForm) allFormNames.push(unitForm)
 
     const unitScalars: string[] = []
@@ -1171,6 +1188,7 @@ export type ExtractInput = {
   kind: 'http' | 'upgrade'
   surface?: 'browser' | 'api'
   connectionType?: 'graph' | 'databricks' | 'service'
+  upstreamBase?: string
   upstreamPathname?: string
   rawDupKeys?: boolean
   mailRecipients?: { domains: string[]; count: number; complete: boolean; attachmentCount?: number }
@@ -1422,6 +1440,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
     const isGraph = input.connectionType === 'graph' || (input.surface === 'api' && isGraphHost)
     const isDatabricks = input.connectionType === 'databricks' || (input.surface === 'api' && input.url.hostname.toLowerCase().endsWith('.azuredatabricks.net'))
     const isService = input.connectionType === 'service'
+    const serviceUpstreamBase = isService ? normalizeServiceUpstreamBase(input.upstreamBase) : undefined
     const upstreamDecodedPath = input.upstreamPathname ? decodePathSegmentsStrict(input.upstreamPathname).decodedPath : decodedPathInfo.decodedPath
     const upstreamDecodedLower = upstreamDecodedPath.toLowerCase()
     const isGraphApiPath = isGraphHost && (decodedLowerPath.startsWith('/v1.0/') || decodedLowerPath.startsWith('/beta/'))
@@ -1429,7 +1448,9 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
     const spRestPath = extractSharePointRestSubpath(upstreamDecodedLower)
     const spDestructiveOp = spRestPath !== '' && /\/(?:recycle|recyclewithparameters|deleteobject|deletebyids?|deleteall|deleteallsecondstageitems|deletewithparameters)(?:\(|$|\/)/i.test(spRestPath)
     const isDeleteByIdsPath = spRestPath !== '' && /\/deletebyids(?:\(|$|\/)/i.test(spRestPath)
-    const isSpBatchPath = /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(upstreamDecodedLower)
+    const isSpBatchPath =
+      /(?:^|\/)(?:_api|_vti_bin)(?:\/[^/]*)?\/\$batch\/?$/i.test(upstreamDecodedLower) ||
+      /(?:^|\/)_vti_bin\/client\.svc\/processquery(?:\/|$)/i.test(upstreamDecodedLower)
 
     if (isSharePointRoute) {
       const spResource = extractSharePointRestSubpath(input.sanitizedPath) || input.sanitizedPath
@@ -1443,7 +1464,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           details: {
             hasRequestDigest: Boolean(input.rawHeaders['x-requestdigest']),
             hasIfMatch,
-            targetDigest: input.isWrite ? makeTargetDigest(undefined, undefined, 'sharepoint') : undefined,
+            targetDigest: input.isWrite ? makeTargetDigest(serviceUpstreamBase, undefined, 'sharepoint') : undefined,
           },
           coverage: 'opaque-batch',
         })
@@ -1477,7 +1498,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
           destructiveAction: spDestructiveOp || undefined,
           bodySelectionIncomplete: bodySelectionIncomplete || undefined,
           selectedIdCount,
-          targetDigest: input.isWrite && !bodySelectionIncomplete ? makeTargetDigest(undefined, bodySelector, 'sharepoint') : undefined,
+          targetDigest: input.isWrite && !bodySelectionIncomplete ? makeTargetDigest(serviceUpstreamBase, bodySelector, 'sharepoint') : undefined,
           override: input.hdr?.['x-http-method'],
         }
         if (!isDeleteByIdsPath) {
@@ -1729,7 +1750,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         extractStatus = fullyIntact ? 'complete' : 'partial'
       }
     } else if (
-      upstreamDecodedLower.includes('/jderest/') ||
+      /(?:^|\/)jderest(?:;[^/]*)?\//i.test(upstreamDecodedLower) ||
       (surface === 'browser' &&
         !input.isLive &&
         obj &&
@@ -1737,24 +1758,60 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         !(isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions) &&
         isE1BodyShape(obj))
     ) {
-      const isJderestPath = upstreamDecodedLower.includes('/jderest/')
-      const m = isJderestPath ? /\/jderest\/(?:v\d+\/)?([^/;?]+)/i.exec(upstreamDecodedPath) : null
-      const rawEndpoint = m ? m[1].toLowerCase() : 'ais'
-      const endpoint = isJderestPath && E1_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : 'ais'
-
-      const e1Act = inspectE1Payload({
-        endpoint,
-        effectiveMethod: input.effectiveMethod,
-        sanitizedPath: input.sanitizedPath,
-        isWrite: input.isWrite,
-        defaultCov,
-        obj,
-        parsedJson,
-        structuredJsonParseFailed,
-        makeTargetDigest: resourceId => makeTargetDigest(resourceId),
-      })
-      actions.push(e1Act)
-      extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
+      const jderestMatch = /(?:^|\/)jderest(?:;[^/]*)?\/(.*)$/i.exec(upstreamDecodedPath)
+      if (jderestMatch) {
+        const jParts = jderestMatch[1].split('/').filter(Boolean).map(s => s.split(';')[0].toLowerCase())
+        if (jParts.length > 0 && /^v\d+(?:\.\d+)*$/.test(jParts[0])) jParts.shift()
+        const rawEndpoint = jParts[0] ?? ''
+        if (E1_STRUCTURED_ENDPOINTS.has(rawEndpoint)) {
+          const e1Act = inspectE1Payload({
+            endpoint: rawEndpoint,
+            effectiveMethod: input.effectiveMethod,
+            sanitizedPath: input.sanitizedPath,
+            isWrite: input.isWrite,
+            defaultCov,
+            obj,
+            parsedJson,
+            structuredJsonParseFailed,
+            makeTargetDigest: resourceId => makeTargetDigest(resourceId),
+          })
+          actions.push(e1Act)
+          extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
+        } else if (E1_META_ENDPOINTS.has(rawEndpoint)) {
+          actions.push({
+            family: 'e1-ais',
+            op: `${rawEndpoint}:${input.effectiveMethod}`,
+            resource: input.sanitizedPath,
+            details: input.isWrite ? { targetDigest: makeTargetDigest(serviceUpstreamBase) } : undefined,
+            coverage: structuredJsonParseFailed ? 'unknown' : defaultCov,
+          })
+          extractStatus = structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
+        } else {
+          const opaqueEndpoint = rawEndpoint === 'orchestrator' || rawEndpoint === 'file' ? rawEndpoint : 'unknown'
+          actions.push({
+            family: 'e1-ais',
+            op: `${opaqueEndpoint}:${input.effectiveMethod}`,
+            resource: input.sanitizedPath,
+            details: input.isWrite ? { targetDigest: makeTargetDigest(serviceUpstreamBase) } : undefined,
+            coverage: structuredJsonParseFailed ? 'unknown' : defaultCov,
+          })
+          extractStatus = structuredJsonParseFailed ? 'opaque' : fullyIntact ? 'complete' : 'partial'
+        }
+      } else {
+        const e1Act = inspectE1Payload({
+          endpoint: 'ais',
+          effectiveMethod: input.effectiveMethod,
+          sanitizedPath: input.sanitizedPath,
+          isWrite: input.isWrite,
+          defaultCov,
+          obj,
+          parsedJson,
+          structuredJsonParseFailed,
+          makeTargetDigest: resourceId => makeTargetDigest(resourceId),
+        })
+        actions.push(e1Act)
+        extractStatus = fullyIntact && e1Act.details?.mutatingFormsTruncated !== true ? 'complete' : 'partial'
+      }
     } else if (isService) {
       actions.push({
         family: 'service',
@@ -1762,7 +1819,7 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
         resource: input.sanitizedPath,
         details: {
           hasIfMatch: hasStrongIfMatch(input.rawHeaders) || undefined,
-          targetDigest: input.isWrite ? makeTargetDigest() : undefined,
+          targetDigest: input.isWrite ? makeTargetDigest(serviceUpstreamBase) : undefined,
         },
         coverage: isBinary || structuredJsonParseFailed ? 'partial' : defaultCov,
       })
