@@ -49,7 +49,8 @@ const $ = id => document.getElementById(id)
 const img = $('img'), url = $('url'), tabs = $('tabs'), driveButton = $('drive'), kb = $('kb')
 const hud = $('hud'), hudBar = $('hud-bar'), hudSummary = $('hud-summary'), hudCounts = $('hud-counts'), hudToggle = $('hud-toggle'), hudList = $('hud-list')
 // ?drive starts the person in control, as for signing in; ?watch only watches, with no control to take.
-const initialDrive = new URLSearchParams(location.search).has('drive')
+const params = new URLSearchParams(location.search)
+const initialDrive = params.has('drive')
 let ws, nextId, pending, targets, current, session, meta, pinned = false, showGen = 0, driving = initialDrive, typed = ''
 
 const send = (method, params = {}, sessionId) => new Promise(resolve => {
@@ -275,6 +276,6 @@ driveButton.onclick = () => {
   }
   connect()
 }
-driveButton.hidden = new URLSearchParams(location.search).has('watch')
+driveButton.hidden = params.has('watch') || initialDrive
 connect()
 </script>

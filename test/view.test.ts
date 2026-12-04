@@ -99,8 +99,11 @@ test('watching auto-follows new tabs, respects manual pin, and falls back to new
   assert.equal(sent.at(-1).params.targetId, 't2')
 })
 
-test('driving mode does not auto-switch when another tab opens', async () => {
-  const { sent, recv, ackAttach, flush } = boot('?drive')
+test('driving mode does not auto-switch when another tab opens and hides #drive on ?drive and ?watch', async () => {
+  assert.equal(boot('').elements.drive.hidden, false, 'default view shows Take control button')
+  assert.equal(boot('?watch').elements.drive.hidden, true, '?watch hides #drive')
+  const { sent, elements, recv, ackAttach, flush } = boot('?drive')
+  assert.equal(elements.drive.hidden, true, '?drive hides duplicate Give back control button')
   recv({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 't1', type: 'page', title: 'Login', url: 'https://e1/login' } } })
   ackAttach('s1'); await flush()
   const countBefore = sent.length
