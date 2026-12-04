@@ -11,13 +11,13 @@ const SENSITIVE_MODIFIER = new Set([
 ])
 const SUFFIX_COMPOUNDS = [
   'client_secret', 'access_token', 'id_token', 'refresh_token', 'session_id',
-  'auth_token', 'jas_token', 'form_digest_value', 'request_digest', 'code_verifier',
+  'auth_token', 'code_verifier',
 ]
 const UNAMBIGUOUS_TOKENS = new Set([
   'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', 'token',
-  'cookie', 'cookies', 'credential', 'credentials', 'bearer', 'jwt', 'assertion',
+  'digest', 'cookie', 'cookies', 'credential', 'credentials', 'bearer', 'jwt', 'assertion',
   'saml', 'xsrf', 'csrf', 'otp', 'mfa', 'totp', 'cvv', 'cvc', 'ssn', 'iban',
-  'oauth', 'jasserver',
+  'oauth',
   'apikey', 'apisecret', 'apitoken', 'accesstoken', 'refreshtoken', 'idtoken',
   'clientsecret', 'sessionid', 'authtoken', 'authkey', 'tempauth', 'accesskey',
   'secretkey', 'privatekey', 'signingkey',
@@ -61,10 +61,33 @@ export function shannonEntropy(s: string): number {
   return h
 }
 
+// Shannon entropy thresholds (bits/char):
+// - HIGH_ENTROPY_THRESHOLD (4.0): base64/alphanumeric tokens in URLs, keys, and unstructured bodies
+//   (avoids false positives on 20-30 char identifiers like CustomerBillingAddress ~3.79).
+// - HEX_ENTROPY_THRESHOLD (3.0): 32+ char hex tokens (max log2(16) = 4.0; random MD5/SHA hex ~3.7-3.98).
+// - VAULT_TOKEN_ENTROPY_THRESHOLD (3.5): SecretVault ingestion floor for cookies/localStorage >= 16 chars.
+const HIGH_ENTROPY_THRESHOLD = 4.0
+const HEX_ENTROPY_THRESHOLD = 3.0
+const VAULT_TOKEN_ENTROPY_THRESHOLD = 3.5
+const HEX_RE = /^[0-9a-f]{32,}$/i
+
+function isHighEntropyString(
+  s: string,
+  minLen: number,
+  opts?: { allowHex?: boolean; requireBase64Hex?: boolean; threshold?: number },
+): boolean {
+  if (s.length < minLen) return false
+  if (UUID_RE.test(s) || ISO_DATE_RE.test(s) || NUMERIC_RE.test(s)) return false
+  if ((opts?.requireBase64Hex ?? true) && !BASE64_HEX_RE.test(s)) return false
+  if (opts?.allowHex && HEX_RE.test(s) && /[a-f]/i.test(s)) {
+    return shannonEntropy(s) >= HEX_ENTROPY_THRESHOLD
+  }
+  return shannonEntropy(s) >= (opts?.threshold ?? HIGH_ENTROPY_THRESHOLD)
+}
+
 export function isTokenShaped(value: string): boolean {
-  if (typeof value !== 'string' || value.length < 16) return false
-  if (NUMERIC_RE.test(value) || UUID_RE.test(value) || ISO_DATE_RE.test(value) || /^https?:\/\//i.test(value)) return false
-  return shannonEntropy(value) >= 3.5
+  if (typeof value !== 'string' || /^https?:\/\//i.test(value)) return false
+  return isHighEntropyString(value, 16, { requireBase64Hex: false, threshold: VAULT_TOKEN_ENTROPY_THRESHOLD })
 }
 
 export function safeDecodeURIComponent(s: string): string {
@@ -151,14 +174,7 @@ export function isSensitiveValue(s: string): boolean {
   for (const re of SINGLE_SECRET_PATTERNS) {
     if (re.test(s)) return true
   }
-  return (
-    s.length >= 32 &&
-    BASE64_HEX_RE.test(s) &&
-    !UUID_RE.test(s) &&
-    !ISO_DATE_RE.test(s) &&
-    !NUMERIC_RE.test(s) &&
-    shannonEntropy(s) >= 4.0
-  )
+  return isHighEntropyString(s, 32)
 }
 
 export function scrubText(input: string): { text: string } {
@@ -276,7 +292,7 @@ export function isDataLikeKey(key: string): boolean {
   if (!key) return false
   if (key.length > 32) return true
   if (EMAIL_RE.test(key) || UUID_RE.test(key) || NUMERIC_RE.test(key) || isSensitiveValue(key)) return true
-  return key.length >= 20 && BASE64_HEX_RE.test(key) && shannonEntropy(key) >= 4.0
+  return isHighEntropyString(key, 20)
 }
 
 export function scrubStructuralKey(k: string): string {
@@ -439,14 +455,9 @@ export function truncateUtf8HeadTail(str: string, maxBytes: number, headBytes?: 
   return `${str.slice(0, headEnd)}${ellipsis}${str.slice(tailStart)}`
 }
 
-const HEX_RE = /^[0-9a-f]{32,}$/i
 const GRAPH_SHARE_TOKEN_RE = /(?:^|['"(])u![A-Za-z0-9+/=_-]{12,}/
 
-const isHighEntropyPathToken = (s: string): boolean => {
-  if (s.length < 24 || UUID_RE.test(s) || ISO_DATE_RE.test(s) || !BASE64_HEX_RE.test(s)) return false
-  if (HEX_RE.test(s) && /[a-f]/i.test(s) && shannonEntropy(s) >= 3.0) return true
-  return shannonEntropy(s) >= 4.0
-}
+const isHighEntropyPathToken = (s: string): boolean => isHighEntropyString(s, 24, { allowHex: true })
 
 export function sanitizePath(pathname: string): string {
   return pathname.split('/').map(seg => {
@@ -464,7 +475,7 @@ export function sanitizePath(pathname: string): string {
 const inferQueryScalarType = (val: string): string =>
   val === '' ? '' : NUMERIC_RE.test(val) ? '<num>' : (val === 'true' || val === 'false') ? '<bool>' : '<str>'
 
-export function sanitizeQueryString(rawSearch: string): string {
+function sanitizeQuery(rawSearch: string, mode: 'template' | 'values', depth = 0): string {
   if (!rawSearch || rawSearch === '?') return rawSearch
   const parts: string[] = []
   for (const p of pairs(rawSearch)) {
@@ -472,61 +483,49 @@ export function sanitizeQueryString(rawSearch: string): string {
       parts.push('')
       continue
     }
+    const keySensitive = isSensitiveValue(p.rawKey) || isSensitiveValue(p.key)
+      || (mode === 'values' && isHighEntropyPathToken(p.key))
     if (!p.hasEq) {
-      if (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key)) parts.push(REDACTED)
-      else parts.push(isDataLikeKey(p.key) ? REDACTED : '<str>')
-      continue
-    }
-    const outK = (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key))
-      ? REDACTED
-      : isDataLikeKey(p.key) ? '<key>' : p.rawKey
-    if (isSensitiveKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal)) {
-      parts.push(`${outK}=${REDACTED}`)
-    } else {
-      parts.push(`${outK}=${inferQueryScalarType(p.val)}`)
-    }
-  }
-  return '?' + parts.join('&')
-}
-
-export function redactQuerySecrets(rawSearch: string, depth = 0): string {
-  if (!rawSearch || rawSearch === '?') return rawSearch
-  const parts: string[] = []
-  for (const p of pairs(rawSearch)) {
-    if (!p.raw) {
-      parts.push('')
-      continue
-    }
-    if (!p.hasEq) {
-      if (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key) || isHighEntropyPathToken(p.key)) parts.push(REDACTED)
+      if (keySensitive) parts.push(REDACTED)
+      else if (mode === 'template') parts.push(isDataLikeKey(p.key) ? REDACTED : '<str>')
       else parts.push(p.rawKey)
       continue
     }
-    const outK = (isSensitiveValue(p.rawKey) || isSensitiveValue(p.key) || isHighEntropyPathToken(p.key))
+    const outK = keySensitive
       ? REDACTED
-      : p.rawKey
-    const isNestedUrlLike =
+      : mode === 'template' && isDataLikeKey(p.key) ? '<key>' : p.rawKey
+    const isNestedUrlLike = mode === 'values' && (
       /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) || p.val.includes('?') || p.val.startsWith('/')
-    const nestedUrlSecret =
-      isNestedUrlLike &&
-      (depth >= 2 || redactAuditTarget(p.val, depth + 1) !== p.val)
-    if (isSensitiveKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal) || isHighEntropyPathToken(p.val) || nestedUrlSecret) {
+    )
+    const nestedUrlSecret = isNestedUrlLike && (depth >= 2 || redactAuditTarget(p.val, depth + 1) !== p.val)
+    const valSensitive = isSensitiveKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal)
+      || (mode === 'values' && (isHighEntropyPathToken(p.val) || nestedUrlSecret))
+    if (valSensitive) {
       parts.push(`${outK}=${REDACTED}`)
     } else {
-      parts.push(`${outK}=${p.rawVal}`)
+      parts.push(`${outK}=${mode === 'template' ? inferQueryScalarType(p.val) : p.rawVal}`)
     }
   }
   return '?' + parts.join('&')
 }
 
-export function redactAuditTarget(raw: string, depth = 0): string {
+export function sanitizeQueryString(rawSearch: string): string {
+  return sanitizeQuery(rawSearch, 'template')
+}
+
+function splitUrlRaw(raw: string): { prefix: string; search: string } {
   const hashIdx = raw.indexOf('#')
   const noFrag = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw
   const qIdx = noFrag.indexOf('?')
-  const rawPrefix = qIdx >= 0 ? noFrag.slice(0, qIdx) : noFrag
-  const rawSearch = qIdx >= 0 ? noFrag.slice(qIdx) : ''
-  let cleanPrefix: string
+  return {
+    prefix: qIdx >= 0 ? noFrag.slice(0, qIdx) : noFrag,
+    search: qIdx >= 0 ? noFrag.slice(qIdx) : '',
+  }
+}
+
+function sanitizeUrlPrefix(rawPrefix: string): string {
   const schemeMatch = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.exec(rawPrefix)
+  let sanitized: string
   if (schemeMatch) {
     const proto = schemeMatch[0]
     const rest = rawPrefix.slice(proto.length)
@@ -535,12 +534,20 @@ export function redactAuditTarget(raw: string, depth = 0): string {
     const rawPath = slashIdx >= 0 ? rest.slice(slashIdx) : ''
     const atIdx = rawAuth.lastIndexOf('@')
     const cleanAuth = scrubText(atIdx >= 0 ? rawAuth.slice(atIdx + 1) : rawAuth).text
-    cleanPrefix = proto + cleanAuth + (rawPath ? sanitizePath(rawPath) : '')
+    sanitized = proto + cleanAuth + (rawPath ? sanitizePath(rawPath) : '')
   } else {
-    cleanPrefix = sanitizePath(rawPrefix)
+    sanitized = sanitizePath(rawPrefix)
   }
-  const cleanSearch = rawSearch ? redactQuerySecrets(rawSearch, depth) : ''
-  return `${cleanPrefix}${cleanSearch}`
+  return scrubText(sanitized).text
+}
+
+function sanitizeRawUrl(raw: string, queryMode: 'template' | 'values', depth = 0): string {
+  const { prefix, search } = splitUrlRaw(raw)
+  return sanitizeUrlPrefix(prefix) + (search ? sanitizeQuery(search, queryMode, depth) : '')
+}
+
+export function redactAuditTarget(raw: string, depth = 0): string {
+  return sanitizeRawUrl(raw, 'values', depth)
 }
 
 export function sanitizeUrl(
@@ -550,30 +557,8 @@ export function sanitizeUrl(
   const maxLen = opts?.maxLen ?? 2048
   const u = typeof raw === 'string' ? URL.parse(raw) : raw
   if (!u) {
-    const rawStr = String(raw)
-    const hashIdx = rawStr.indexOf('#')
-    const noFrag = hashIdx >= 0 ? rawStr.slice(0, hashIdx) : rawStr
-    const qIdx = noFrag.indexOf('?')
-    const rawPrefix = qIdx >= 0 ? noFrag.slice(0, qIdx) : noFrag
-    const rawSearch = qIdx >= 0 ? noFrag.slice(qIdx) : ''
-    let sanitizedPrefix: string
-    const schemeMatch = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.exec(rawPrefix)
-    if (schemeMatch) {
-      const proto = schemeMatch[0]
-      const rest = rawPrefix.slice(proto.length)
-      const slashIdx = rest.search(/[\/\\]/)
-      const rawAuth = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest
-      const rawPath = slashIdx >= 0 ? rest.slice(slashIdx) : ''
-      const atIdx = rawAuth.lastIndexOf('@')
-      const cleanAuth = atIdx >= 0 ? rawAuth.slice(atIdx + 1) : rawAuth
-      sanitizedPrefix = proto + cleanAuth + (rawPath ? sanitizePath(rawPath) : '')
-    } else {
-      sanitizedPrefix = sanitizePath(rawPrefix)
-    }
-    const scrubbedPrefix = scrubText(sanitizedPrefix).text
-    const sq = rawSearch ? sanitizeQueryString(rawSearch) : ''
     return {
-      url: truncateUtf8HeadTail(scrubbedPrefix + sq, maxLen),
+      url: truncateUtf8HeadTail(sanitizeRawUrl(String(raw), 'template'), maxLen),
       path: '/',
       authority: '',
       scheme: 'http',

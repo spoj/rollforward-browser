@@ -186,7 +186,7 @@ test('Live View HUD polls /view/activity with textContent-only DOM, suppresses o
       URL, URLSearchParams, WebSocket: FakeWS,
       fetch: async (u: string) => {
         fetched.push(u)
-        const next = responses.shift() ?? { status: 200, body: { live: false, nextCursor: 1, writeCount: 0, blockedCount: 0, dropped: 0, events: [] } }
+        const next = responses.shift() ?? { status: 200, body: { live: false, httpCursor: 1, cdpCursor: 0, writeCount: 0, blockedCount: 0, dropped: 0, events: [] } }
         return { status: next.status, ok: next.status >= 200 && next.status < 300, json: async () => next.body }
       },
       setTimeout: (fn: () => void) => { timerCb = fn; return 1 },
@@ -205,12 +205,18 @@ test('Live View HUD polls /view/activity with textContent-only DOM, suppresses o
 
   // 2. Watching polls /view/activity, renders textContent-only rows, expands/collapses, hides while driving
   const watchHud = makeHudBoot('?watch', [
-    { status: 200, body: { live: false, nextCursor: 2, writeCount: 1, blockedCount: 0, dropped: 0, events: [{ n: 2, t: '2026-11-27T12:00:00Z', kind: 'http', method: 'POST', status: 200, isWrite: true, detail: 'erp.example/api/<script>' }] } },
+    { status: 200, body: { live: false, httpCursor: 2, cdpCursor: 1, writeCount: 1, blockedCount: 0, dropped: 0, events: [{ n: 2, t: '2026-11-27T12:00:00Z', kind: 'http', method: 'POST', status: 200, isWrite: true, detail: 'erp.example/api/<script>' }] } },
+    { status: 200, body: { live: false, httpCursor: 2, cdpCursor: 1, writeCount: 1, blockedCount: 0, dropped: 0, events: [] } },
   ])
   await watchHud.flush()
   await watchHud.flush()
   assert.equal(watchHud.fetched.length, 1)
-  assert.match(watchHud.fetched[0], /\/sessions\/s1\/view\/activity\?after=0$/)
+  assert.match(watchHud.fetched[0], /\/sessions\/s1\/view\/activity\?httpAfter=0&cdpAfter=0$/)
+  watchHud.tick()
+  await watchHud.flush()
+  await watchHud.flush()
+  assert.equal(watchHud.fetched.length, 2)
+  assert.match(watchHud.fetched[1], /\/sessions\/s1\/view\/activity\?httpAfter=2&cdpAfter=1$/)
   assert.equal(watchHud.elements.hud.hidden, false)
   assert.equal(watchHud.createdRows.length, 1)
   assert.match(watchHud.createdRows[0].textContent, /POST 200 erp\.example\/api\/<script>/)

@@ -93,7 +93,7 @@ test('SecretVault two-pool isolation prevents cookie poisoning and preserves tru
 })
 
 test('isAuthUrl recognizes auth hosts, callbacks, dot segments, percent-encoding, and matrix params', () => {
-  assert.equal(isAuthUrl('https://erp.example/jderest/v2/formservice;x=/login'), false)
+  assert.equal(isAuthUrl('https://erp.example/jderest/v2/formservice;x=/login'), true)
   assert.equal(isAuthUrl('https://erp.example/jderest/v2/formservice;x=%2Flogin'), false)
   assert.equal(isAuthUrl('https://erp.example/app;v=1/login'), true)
   assert.equal(isAuthUrl('https://erp.example/sso/callback'), true)

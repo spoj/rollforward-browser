@@ -6,7 +6,6 @@ import os from 'node:os'
 import { domainToASCII } from 'node:url'
 import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
-import { createDriveVaultTap } from './cdp-tap.ts'
 import { ByteBudget, type AuditV2Config, type V2Entry } from './proxy.ts'
 
 const VERSION = '0.3.7'
@@ -327,9 +326,6 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   }
 
   if (rest === '/cdp-log' && req.method === 'GET') {
-    if (!s.cdpTap) {
-      return json(res, 200, { oldestCursor: 0, nextCursor: 0, hasMore: false, dropped: 0, entries: [] })
-    }
     const after = Math.max(0, Number(searchParams.get('after') ?? '0') || 0)
     const limit = Math.min(500, Math.max(1, Number(searchParams.get('limit') ?? '500') || 500))
     return json(res, 200, s.cdpTap.getPage(after, limit))
@@ -346,8 +342,8 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (rest === '/view' && req.method === 'GET') return res.writeHead(200, { 'content-type': 'text/html' }).end(viewPage)
   if (rest === '/view/activity' && req.method === 'GET') {
     if (s.auditV2.hud === false) throw fail(404, 'activity hud not enabled')
-    const after = Math.max(0, Number(searchParams.get('after') ?? '0') || 0)
-    return json(res, 200, s.getActivity(after), { 'cache-control': 'no-store' })
+    const num = (k: string) => Math.max(0, Number(searchParams.get(k) ?? '0') || 0)
+    return json(res, 200, s.getActivity({ httpAfter: num('httpAfter'), cdpAfter: num('cdpAfter') }), { 'cache-control': 'no-store' })
   }
   if (rest === '/page' && req.method === 'GET') return json(res, 200, await s.page())
   if (rest === '/hosts' && req.method === 'PUT') {
@@ -459,7 +455,7 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
     return socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n')
   }
 
-  const tapExternalCdp = rest === '/cdp' && !isInternalPw && Boolean(s.cdpTap)
+  const tapExternalCdp = rest === '/cdp' && !isInternalPw
   const tapDriveVault = rest === '/view/drive'
 
   s.registerUpgradeSocket(socket, isInternalPw)
@@ -490,11 +486,9 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
       up.destroy()
     }
     const tap = tapExternalCdp
-      ? s.cdpTap!.attachConnection({ onError: onTapError })
+      ? s.cdpTap.attachConnection({ onError: onTapError })
       : tapDriveVault
-        ? (s.cdpTap
-            ? s.cdpTap.attachConnection({ live: true, driveVault: true, onError: onTapError })
-            : createDriveVaultTap(s.vault, onTapError))
+        ? s.cdpTap.attachConnection({ live: true, driveVault: true, onError: onTapError })
         : undefined
     if (tap && head.length) {
       tap.feed(head)

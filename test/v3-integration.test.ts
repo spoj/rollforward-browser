@@ -131,12 +131,17 @@ test('end-to-end: /view/drive tapped into CDP log with live:true + OTP vault scr
   await cdpSession.send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: ['/tmp/doc.txt'] })
   await agent.close()
 
-  // Log-derived /view/activity HUD returns no-store and hides live-period events
-  const hud = await api('GET', `${activity}?after=0`)
+  // Log-derived /view/activity HUD returns no-store, hides live-period events, and uses separate httpCursor/cdpCursor
+  const hud = await api('GET', `${activity}?httpAfter=0&cdpAfter=0`)
   assert.equal(hud.status, 200)
   assert.equal(hud.headers.get('cache-control'), 'no-store')
   assert.equal(hud.body.live, false)
+  assert.equal(typeof hud.body.httpCursor, 'number')
+  assert.equal(typeof hud.body.cdpCursor, 'number')
   assert.ok(!JSON.stringify(hud.body).includes('739104'))
+  const hudNext = await api('GET', `${activity}?httpAfter=${hud.body.httpCursor}&cdpAfter=${hud.body.cdpCursor}`)
+  assert.equal(hudNext.status, 200)
+  assert.deepEqual(hudNext.body.events, [])
 
   // Idempotent POST /seal
   const snap1 = await api('POST', seal)
@@ -161,7 +166,7 @@ test('end-to-end: /view/drive tapped into CDP log with live:true + OTP vault scr
   assert.ok(entries.some(e => e.path === '/update' && e.isWrite === true))
   assert.ok(!JSON.stringify(entries).includes('739104'), 'OTP scrubbed from HTTP log')
 
-  // Drain /cdp-log?after=0: includes /view/drive commands with live: true AND agent commands without wrapper fingerprinting
+  // Drain /cdp-log?after=0: includes /view/drive commands with live: true AND uniform agent commands
   const cdpPage = await api('GET', `${cdpLog}?after=0&limit=500`)
   assert.equal(cdpPage.status, 200)
   assert.equal(cdpPage.body.nextCursor, snap1.body.cdpCursor)
@@ -169,8 +174,8 @@ test('end-to-end: /view/drive tapped into CDP log with live:true + OTP vault scr
   const cdpEntries = cdpPage.body.entries as any[]
   assert.ok(cdpEntries.some(e => e.rec === '_tap.summary'))
   assert.ok(cdpEntries.some(e => e.live === true), '/view/drive commands tapped into CDP log with live: true')
-  assert.ok(cdpEntries.some(e => e.method === 'Runtime.callFunctionOn' && typeof e.summary?.fnLen === 'number' && typeof e.summary?.fnHash64 === 'string' && typeof e.summary?.argCount === 'number' && !('wrapper' in e.summary)))
-  assert.ok(cdpEntries.some(e => e.method === 'DOM.setFileInputFiles'))
+  assert.ok(cdpEntries.some(e => e.method === 'Runtime.callFunctionOn' && typeof e.bytes === 'number' && typeof e.sha256 === 'string' && !('summary' in e)))
+  assert.ok(cdpEntries.some(e => e.method === 'DOM.setFileInputFiles' && Array.isArray(e.files) && e.files.includes('/tmp/doc.txt')))
   assert.ok(!JSON.stringify(cdpEntries).includes('739104'), 'OTP scrubbed from CDP log')
 
   // DELETE ?sealed=1 reclaims

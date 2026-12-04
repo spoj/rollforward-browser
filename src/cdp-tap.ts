@@ -4,38 +4,43 @@ import {
   isDataLikeKey,
   isSensitiveValue,
   sanitizeUrl,
-  scanJsonDuplicateKeys,
   scrubDeep,
-  scrubStructuralKey,
   scrubText,
   truncateUtf8HeadTail,
   type SecretVault,
 } from './redact.ts'
 
 const MAX_MSG_HEAD = 65_536
-const MAX_DRIVE_MSG = 4_096
 const MAX_CONTROL_LEN = 125
 const MAX_FRAME_LEN = 256 * 1024 * 1024
 const MAX_METHOD_NAMES = 256
 const MAX_METHOD_NAME_BYTES = 64
 const DEFAULT_MAX_ENTRIES = 4_000
-const MAX_OVERFLOW_HIGH_SEV = 64
 const MAX_PAGE_BYTES = 4 * 1024 * 1024
-const SAFE_CDP_IDENT_RE = /^[A-Za-z0-9_.:-]{1,64}$/
+const SAFE_CDP_METHOD_RE = /^[A-Za-z][A-Za-z0-9_]{0,31}\.[A-Za-z][A-Za-z0-9_]{0,47}$/
+
+const EVAL_SCRIPT_METHODS = new Set([
+  'Runtime.callFunctionOn',
+  'Runtime.evaluate',
+  'Page.addScriptToEvaluateOnNewDocument',
+  'Runtime.compileScript',
+  'Debugger.evaluateOnCallFrame',
+  'Debugger.setScriptSource',
+])
 
 export type CdpEntry = {
   n: number
-  rec?: 'cdp'
   t: string
-  lastT?: string
-  count?: number
   conn: number
   cdpSession?: string
   method: string
-  severity?: 'high'
-  ambiguous?: true
   live?: true
-  summary?: Record<string, unknown>
+  url?: string
+  files?: string[]
+  bytes?: number
+  sha256?: string
+  innerMethod?: string
+  depthLimited?: true
 }
 
 export type CdpTapSummary = {
@@ -45,7 +50,6 @@ export type CdpTapSummary = {
   methodCounts: Record<string, number>
   depthLimited: number
   droppedCdp: number
-  droppedHighSeverity: number
 }
 
 export type CdpLogRecord = CdpEntry | CdpTapSummary
@@ -221,65 +225,45 @@ export class WsFrameParser {
   }
 }
 
-const HIGH_SEVERITY_METHODS = new Set([
-  'Target.exposeDevToolsProtocol',
-  'Runtime.addBinding',
-  'Runtime.compileScript',
-  'Runtime.runScript',
-  'Debugger.evaluateOnCallFrame',
-  'Debugger.setScriptSource',
-  'Page.setDocumentContent',
-  'DOM.setOuterHTML',
-  'DOM.setAttributeValue',
-])
+const sha256Hex = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
 
-const CONTROL_KEYS = new Set([
-  'Enter', 'Escape', 'Tab',
-  'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
-])
-
-const NAV_SIMPLE_METHODS = new Set(['Page.reload', 'Page.goBack', 'Page.goForward', 'Target.closeTarget'])
-const MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward'])
-const NET_SIMPLE_METHODS = new Set([
-  'Network.deleteCookies', 'Storage.clearCookies', 'Fetch.enable',
-  'Network.setRequestInterception', 'Browser.setDownloadBehavior',
-  'Page.setDownloadBehavior', 'Page.printToPDF',
-])
-
-const hash64 = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16)
-
-function scrubCdpIdent(raw: unknown, maxBytes = 64): string | undefined {
-  if (typeof raw !== 'string' || !raw) return undefined
-  const s = scrubText(raw).text
-  if (s.includes('[REDACTED') || isSensitiveValue(s)) return '[REDACTED]'
-  return truncateUtf8HeadTail(s, maxBytes)
+function sanitizeCdpMethod(raw: string): string {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_METHOD_NAME_BYTES || !SAFE_CDP_METHOD_RE.test(raw)) return '_unknown'
+  if (isSensitiveValue(raw) || raw.split('.').some(part => isDataLikeKey(part))) return '_unknown'
+  return scrubText(raw).text === raw ? raw : '_unknown'
 }
 
 function scrubCdpSessionId(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !raw) return undefined
   if (/^[A-Fa-f0-9_-]{1,40}$/.test(raw) && !isSensitiveValue(raw)) return raw
-  return `sid:${hash64(raw)}`
+  return `sid:${sha256Hex(raw).slice(0, 16)}`
 }
 
-type PendingSlot = {
-  key: string
-  conn: number
-  cdpSession?: string
-  method: string
-  firstT: string
-  lastT: string
-  count: number
-  severity?: 'high'
-  ambiguous?: true
-  live?: true
-  summary?: Record<string, unknown>
-  timer: NodeJS.Timeout
+function sanitizeNavUrl(rawUrl: unknown, vault?: SecretVault): string {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  const stripped = rawUrl.trim().replace(/[\u0000-\u001f]+/g, '')
+  const parsed = URL.parse(stripped)
+  if (!parsed) return '[REDACTED]'
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    const rawHost = stripped.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0] ?? ''
+    if (vault && (vault.scrub(parsed.host).count > 0 || (rawHost && vault.scrub(rawHost).count > 0))) {
+      return `${parsed.protocol}//[REDACTED]`
+    }
+    return sanitizeUrl(parsed).url
+  }
+  if (/^about:(?:blank|srcdoc)$/i.test(stripped)) {
+    return vault && vault.scrub(stripped).count > 0 ? '[REDACTED]' : stripped.toLowerCase()
+  }
+  const rawScheme = stripped.slice(0, parsed.protocol.length)
+  if (vault && (vault.scrub(parsed.protocol).count > 0 || vault.scrub(rawScheme).count > 0)) {
+    return '[REDACTED]'
+  }
+  return `${parsed.protocol}[REDACTED]`
 }
 
 export type CdpTapOptions = {
   vault?: SecretVault
   isLive: () => boolean
-  coalesceMs?: number
   maxEntries?: number
   onFileUpload?: () => void
 }
@@ -291,17 +275,12 @@ export class CdpSessionTap {
   private methodCounts = new Map<string, number>()
   private depthLimited = 0
   private droppedCdp = 0
-  private droppedHighSeverity = 0
-  private overflowHighSevUsed = 0
-  private pendingByConn = new Map<number, PendingSlot>()
   private sealed = false
   private opts: CdpTapOptions
-  private coalesceMs: number
   private maxEntries: number
 
   constructor(opts: CdpTapOptions) {
     this.opts = opts
-    this.coalesceMs = opts.coalesceMs ?? 2_000
     this.maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES
   }
 
@@ -313,91 +292,22 @@ export class CdpSessionTap {
     return this.droppedCdp
   }
 
-  private countMethod(rawMethod: string) {
-    const valid =
-      SAFE_CDP_IDENT_RE.test(rawMethod) &&
-      Buffer.byteLength(rawMethod, 'utf8') <= MAX_METHOD_NAME_BYTES &&
-      !isSensitiveValue(rawMethod) &&
-      !isDataLikeKey(rawMethod)
-    const key = valid && (this.methodCounts.has(rawMethod) || this.methodCounts.size < MAX_METHOD_NAMES) ? rawMethod : '_unknown_other'
+  private countMethod(rawMethod: string, safeMethod = sanitizeCdpMethod(rawMethod)) {
+    const key = safeMethod !== '_unknown' && (this.methodCounts.has(safeMethod) || this.methodCounts.size < MAX_METHOD_NAMES)
+      ? safeMethod
+      : '_unknown_other'
     this.methodCounts.set(key, (this.methodCounts.get(key) ?? 0) + 1)
   }
 
   private appendRecord(rec: Omit<CdpEntry, 'n'>): CdpEntry | null {
     if (this.sealed) return null
-    const isHigh = rec.severity === 'high'
     if (this.entries.length >= this.maxEntries) {
-      if (isHigh && this.overflowHighSevUsed < MAX_OVERFLOW_HIGH_SEV) {
-        this.overflowHighSevUsed++
-      } else {
-        this.droppedCdp++
-        if (isHigh) this.droppedHighSeverity++
-        return null
-      }
+      this.droppedCdp++
+      return null
     }
     const entry = scrubDeep({ n: ++this.cursor, ...rec }, this.opts.vault, { skipTopLevelKeys: true })
     this.entries.push(entry)
     return entry
-  }
-
-  private flushConn(conn: number) {
-    const slot = this.pendingByConn.get(conn)
-    if (!slot) return
-    clearTimeout(slot.timer)
-    this.pendingByConn.delete(conn)
-    this.appendRecord({
-      t: slot.firstT,
-      ...(slot.count > 1 && { lastT: slot.lastT, count: slot.count }),
-      conn: slot.conn,
-      ...(slot.cdpSession && { cdpSession: slot.cdpSession }),
-      method: slot.method,
-      ...(slot.severity && { severity: slot.severity }),
-      ...(slot.ambiguous && { ambiguous: true as const }),
-      ...(slot.live && { live: true as const }),
-      ...(slot.summary && { summary: slot.summary }),
-    })
-  }
-
-  private enqueue(
-    conn: number,
-    cdpSession: string | undefined,
-    method: string,
-    severity: 'high' | undefined,
-    ambiguous: boolean,
-    summary: Record<string, unknown> | undefined,
-    forceLive = false,
-  ) {
-    if (this.sealed) return
-    const now = new Date().toISOString()
-    const live = forceLive || this.opts.isLive()
-    const key = `${cdpSession ?? ''}|${method}|${severity ?? ''}|${ambiguous ? 1 : 0}|${live ? 1 : 0}|${summary ? JSON.stringify(summary) : ''}`
-
-    const existing = this.pendingByConn.get(conn)
-    if (existing) {
-      if (existing.key === key) {
-        existing.count++
-        existing.lastT = now
-        return
-      }
-      this.flushConn(conn)
-    }
-
-    const timer = setTimeout(() => this.flushConn(conn), this.coalesceMs)
-    timer.unref()
-    this.pendingByConn.set(conn, {
-      key,
-      conn,
-      cdpSession,
-      method,
-      firstT: now,
-      lastT: now,
-      count: 1,
-      severity,
-      ambiguous: ambiguous ? true : undefined,
-      live: live ? true : undefined,
-      summary,
-      timer,
-    })
   }
 
   private handleCommand(
@@ -405,22 +315,28 @@ export class CdpSessionTap {
     rawText: string,
     cdpSessionFallback: string | undefined,
     depth: number,
-    rawTotalBytes?: number,
     forceLive = false,
     onParsed?: (method: string, params: Record<string, unknown>) => void,
-    outerAmbiguous = false,
   ) {
     if (this.sealed) return
+    const live = forceLive || this.opts.isLive()
     let parsed: any
     try {
       parsed = JSON.parse(rawText)
     } catch {
-      this.countMethod('_unparsed')
-      this.enqueue(conn, cdpSessionFallback, '_tap.unparsed', 'high', outerAmbiguous, { bytes: Buffer.byteLength(rawText, 'utf8') }, forceLive)
+      this.methodCounts.set('_unparsed', (this.methodCounts.get('_unparsed') ?? 0) + 1)
+      this.appendRecord({
+        t: new Date().toISOString(),
+        conn,
+        ...(cdpSessionFallback && { cdpSession: scrubCdpSessionId(cdpSessionFallback) }),
+        method: '_tap.unparsed',
+        bytes: Buffer.byteLength(rawText, 'utf8'),
+        ...(live && { live: true as const }),
+      })
       return
     }
     if (!parsed || typeof parsed !== 'object' || typeof parsed.method !== 'string') {
-      this.countMethod('_unparsed')
+      this.methodCounts.set('_unparsed', (this.methodCounts.get('_unparsed') ?? 0) + 1)
       return
     }
 
@@ -428,159 +344,58 @@ export class CdpSessionTap {
     const cdpSession = scrubCdpSessionId(typeof parsed.sessionId === 'string' ? parsed.sessionId : cdpSessionFallback)
     const params: Record<string, unknown> = parsed.params && typeof parsed.params === 'object' ? parsed.params : {}
     onParsed?.(rawMethod, params)
-    const ambiguous = outerAmbiguous || scanJsonDuplicateKeys(rawText)
 
-    this.countMethod(rawMethod)
-    const safeMethod = scrubCdpIdent(rawMethod, MAX_METHOD_NAME_BYTES) ?? '_unknown'
+    const safeMethod = sanitizeCdpMethod(rawMethod)
+    this.countMethod(rawMethod, safeMethod)
 
     if (rawMethod === 'Target.sendMessageToTarget' && typeof params.message === 'string') {
       if (depth >= 2) {
         this.depthLimited++
-        this.enqueue(conn, cdpSession, safeMethod, 'high', ambiguous, { depthLimited: true }, forceLive)
+        this.appendRecord({
+          t: new Date().toISOString(),
+          conn,
+          ...(cdpSession && { cdpSession }),
+          method: safeMethod,
+          depthLimited: true,
+          ...(live && { live: true as const }),
+        })
         return
       }
       const innerSession = typeof params.sessionId === 'string' ? params.sessionId : cdpSession
-      const innerTotalBytes = Math.max(rawTotalBytes ?? 0, Buffer.byteLength(params.message, 'utf8'))
-      this.handleCommand(conn, params.message, innerSession, depth + 1, innerTotalBytes, forceLive, onParsed, ambiguous)
+      this.handleCommand(conn, params.message, innerSession, depth + 1, forceLive, onParsed)
       return
     }
 
-    let severity: 'high' | undefined = ambiguous ? 'high' : undefined
-    let summary: Record<string, unknown> | undefined
-    let capture = false
+    const rec: Omit<CdpEntry, 'n'> = {
+      t: new Date().toISOString(),
+      conn,
+      ...(cdpSession && { cdpSession }),
+      method: safeMethod,
+      ...(live && { live: true as const }),
+    }
 
-    if (rawMethod === 'Runtime.callFunctionOn') {
-      capture = true
-      const fn = typeof params.functionDeclaration === 'string' ? params.functionDeclaration : ''
-      const fnLen = Buffer.byteLength(fn, 'utf8')
-      const args = Array.isArray(params.arguments) ? params.arguments : []
-      summary = { fnLen, fnHash64: hash64(fn), argCount: args.length }
-      if (fnLen > 16_384 || (rawTotalBytes ?? 0) > 16_384) severity = 'high'
-    } else if (rawMethod === 'Runtime.evaluate' || rawMethod === 'Page.addScriptToEvaluateOnNewDocument') {
-      capture = true
-      const expr = typeof params.expression === 'string' ? params.expression : typeof params.source === 'string' ? params.source : ''
-      const exprLen = Buffer.byteLength(expr, 'utf8')
-      summary = { exprLen, exprHash64: hash64(expr) }
-      if (exprLen > 16_384 || (rawTotalBytes ?? 0) > 16_384) severity = 'high'
-    } else if (HIGH_SEVERITY_METHODS.has(rawMethod)) {
-      capture = true
-      severity = 'high'
-      if (rawMethod === 'DOM.setAttributeValue' || rawMethod === 'Runtime.addBinding') {
-        summary = { name: scrubCdpIdent(params.name, 128) ?? '' }
-      } else if (rawMethod === 'Runtime.compileScript' || rawMethod === 'Debugger.evaluateOnCallFrame' || rawMethod === 'Debugger.setScriptSource') {
-        const expr = typeof params.expression === 'string' ? params.expression : typeof params.scriptSource === 'string' ? params.scriptSource : ''
-        summary = { exprLen: Buffer.byteLength(expr, 'utf8'), exprHash64: hash64(expr) }
-      } else {
-        summary = {}
-      }
-    } else if (rawMethod.startsWith('Debugger.setBreakpoint') && typeof params.condition === 'string' && params.condition.length > 0) {
-      capture = true
-      severity = 'high'
-      summary = { conditionLen: Buffer.byteLength(params.condition, 'utf8'), conditionHash64: hash64(params.condition) }
-    } else if (rawMethod === 'Page.navigate' || rawMethod === 'Target.createTarget') {
-      capture = true
-      const rawUrl = typeof params.url === 'string' ? params.url : ''
-      const stripped = rawUrl.trim().replace(/[\u0000-\u001f]+/g, '')
-      const vault = this.opts.vault
-      const rawHit = Boolean(vault && (vault.scrub(rawUrl).count > 0 || (stripped !== rawUrl && vault.scrub(stripped).count > 0)))
-      let navUrl: string
-      let extra: Record<string, unknown> = {}
-
-      if (/^https?:/i.test(stripped)) {
-        const parsed = URL.parse(stripped)
-        const scheme = /^https:/i.test(stripped) ? 'https:' : 'http:'
-        if (!parsed || (rawHit && vault!.scrub(parsed.host).count > 0)) {
-          navUrl = `${scheme}//[REDACTED]`
-        } else {
-          navUrl = sanitizeUrl(parsed).url
-        }
-      } else if (/^data:/i.test(stripped)) {
-        severity = 'high'
-        const comma = stripped.indexOf(',')
-        const meta = (comma >= 0 ? stripped.slice(5, comma) : stripped.slice(5)).split(';')[0].trim()
-        const mime = !rawHit && /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/.test(meta) ? meta.toLowerCase() : '[REDACTED]'
-        navUrl = `data:${mime};len=${Buffer.byteLength(rawUrl, 'utf8')}`
-      } else {
-        const schemeMatch = /^([a-z][a-z0-9+.-]{0,15}):/i.exec(stripped)
-        const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : 'unknown'
-        if (scheme === 'javascript' || scheme === 'vbscript') {
-          severity = 'high'
-          navUrl = rawHit ? '[REDACTED]' : `${scheme}:[REDACTED]`
-          extra = { exprLen: Buffer.byteLength(rawUrl, 'utf8'), exprHash64: hash64(rawUrl) }
-        } else if (/^about:(?:blank|srcdoc)$/i.test(stripped)) {
-          navUrl = rawHit ? '[REDACTED]' : stripped.toLowerCase()
-        } else {
-          navUrl = rawHit ? '[REDACTED]' : `${scheme}:[REDACTED]`
-          extra = { len: Buffer.byteLength(rawUrl, 'utf8') }
-        }
-      }
-      summary = { url: navUrl, ...extra }
-    } else if (NAV_SIMPLE_METHODS.has(rawMethod)) {
-      capture = true
-      summary = {}
+    if (rawMethod === 'Page.navigate' || rawMethod === 'Target.createTarget') {
+      rec.url = sanitizeNavUrl(params.url, this.opts.vault)
     } else if (rawMethod === 'DOM.setFileInputFiles') {
-      capture = true
-      const files = Array.isArray(params.files)
+      rec.files = Array.isArray(params.files)
         ? params.files.filter((f): f is string => typeof f === 'string').slice(0, 32).map(f => truncateUtf8HeadTail(scrubText(f).text, 256))
         : []
-      summary = { files }
       this.opts.onFileUpload?.()
-    } else if (rawMethod === 'Input.dispatchMouseEvent') {
-      if (params.type === 'mousePressed') {
-        capture = true
-        const rawBtn = typeof params.button === 'string' ? params.button : undefined
-        summary = {
-          button: rawBtn && MOUSE_BUTTONS.has(rawBtn) ? rawBtn : rawBtn ? 'other' : undefined,
-          x: typeof params.x === 'number' ? Math.round(params.x) : undefined,
-          y: typeof params.y === 'number' ? Math.round(params.y) : undefined,
-        }
-      }
-    } else if (rawMethod === 'Input.insertText' || rawMethod === 'Input.imeSetComposition') {
-      capture = true
-      summary = { len: typeof params.text === 'string' ? params.text.length : 0 }
-    } else if (rawMethod === 'Input.dispatchKeyEvent') {
-      if (params.type === 'char') {
-        capture = true
-        summary = { len: typeof params.text === 'string' ? params.text.length : 0 }
-      } else if ((params.type === 'keyDown' || params.type === 'rawKeyDown') && typeof params.key === 'string' && CONTROL_KEYS.has(params.key)) {
-        capture = true
-        summary = { key: params.key }
-      }
-    } else if (rawMethod === 'Network.setExtraHTTPHeaders') {
-      capture = true
-      const hdrs = params.headers && typeof params.headers === 'object'
-        ? Object.keys(params.headers as Record<string, unknown>).slice(0, 64).map(k => truncateUtf8HeadTail(scrubStructuralKey(k), 64))
-        : []
-      summary = { headerNames: hdrs }
-    } else if (rawMethod === 'Network.setCookie') {
-      capture = true
-      summary = { name: scrubCdpIdent(params.name, 64), domain: scrubCdpIdent(params.domain, 128) }
-    } else if (rawMethod === 'Storage.setCookies') {
-      capture = true
-      const cookies = Array.isArray(params.cookies)
-        ? params.cookies.slice(0, 32).map(c => ({
-            name: scrubCdpIdent((c as any)?.name, 64),
-            domain: scrubCdpIdent((c as any)?.domain, 128),
-          }))
-        : []
-      summary = { cookies }
-    } else if (rawMethod === 'DOMStorage.setDOMStorageItem') {
-      capture = true
-      summary = { key: truncateUtf8HeadTail(typeof params.key === 'string' ? scrubStructuralKey(params.key) : '', 64) }
-    } else if (rawMethod === 'Storage.setStorageItems') {
-      capture = true
-      const items = Array.isArray(params.items)
-        ? params.items.slice(0, 32).map(it => truncateUtf8HeadTail(scrubStructuralKey(typeof (it as any)?.key === 'string' ? (it as any).key : ''), 64))
-        : []
-      summary = { keys: items }
-    } else if (NET_SIMPLE_METHODS.has(rawMethod)) {
-      capture = true
-      summary = {}
+    } else if (EVAL_SCRIPT_METHODS.has(rawMethod)) {
+      const code = typeof params.functionDeclaration === 'string'
+        ? params.functionDeclaration
+        : typeof params.expression === 'string'
+          ? params.expression
+          : typeof params.source === 'string'
+            ? params.source
+            : typeof params.scriptSource === 'string'
+              ? params.scriptSource
+              : ''
+      rec.bytes = Buffer.byteLength(code, 'utf8')
+      rec.sha256 = sha256Hex(code)
     }
 
-    if (capture || ambiguous) {
-      this.enqueue(conn, cdpSession, safeMethod, severity, ambiguous, summary, forceLive)
-    }
+    this.appendRecord(rec)
   }
 
   attachConnection(connOpts?: { live?: boolean; driveVault?: boolean; onError?: (reason: string) => void }): { feed: (chunk: Buffer) => void; close: () => void } {
@@ -601,11 +416,11 @@ export class CdpSessionTap {
         if (msg.truncated) {
           const headText = msg.head.toString('utf8')
           const rawInner = /"method"\s*:\s*"([^"]{1,64})"/.exec(headText)?.[1]
-          let safeInner: string | undefined
+          let innerMethod: string | undefined
           if (rawInner) {
-            this.countMethod(rawInner)
-            const si = scrubCdpIdent(rawInner, MAX_METHOD_NAME_BYTES)
-            safeInner = si && SAFE_CDP_IDENT_RE.test(si) && !isDataLikeKey(si) ? si : '_unknown'
+            const safeInner = sanitizeCdpMethod(rawInner)
+            this.countMethod(rawInner, safeInner)
+            if (safeInner !== '_unknown') innerMethod = safeInner
           }
           const sid = scrubCdpSessionId(/"sessionId"\s*:\s*"([^"]{1,128})"/.exec(headText)?.[1])
           const live = forceLive || this.opts.isLive()
@@ -614,12 +429,9 @@ export class CdpSessionTap {
             conn,
             ...(sid && { cdpSession: sid }),
             method: '_tap.oversized',
-            severity: 'high',
+            ...(innerMethod && { innerMethod }),
+            bytes: msg.totalBytes,
             ...(live && { live: true as const }),
-            summary: {
-              bytes: msg.totalBytes,
-              ...(safeInner && { innerMethod: safeInner }),
-            },
           })
           return
         }
@@ -629,7 +441,6 @@ export class CdpSessionTap {
           text,
           undefined,
           0,
-          msg.totalBytes,
           forceLive,
           driveBuf ? (m, p) => driveBuf.onEvent(m, p) : undefined,
         )
@@ -649,14 +460,12 @@ export class CdpSessionTap {
       close: () => {
         parser.close()
         driveBuf?.flush()
-        this.flushConn(conn)
       },
     }
   }
 
   seal(): { cdpCursor: number; droppedCdp: number } {
     if (this.sealed) return { cdpCursor: this.cursor, droppedCdp: this.droppedCdp }
-    for (const conn of [...this.pendingByConn.keys()]) this.flushConn(conn)
     const summary: CdpTapSummary = {
       n: ++this.cursor,
       rec: '_tap.summary',
@@ -664,7 +473,6 @@ export class CdpSessionTap {
       methodCounts: Object.fromEntries(this.methodCounts),
       depthLimited: this.depthLimited,
       droppedCdp: this.droppedCdp,
-      droppedHighSeverity: this.droppedHighSeverity,
     }
     this.entries.push(scrubDeep(summary, this.opts.vault, { skipTopLevelKeys: true }))
     this.sealed = true
@@ -676,40 +484,6 @@ export class CdpSessionTap {
   }
 
   clear(): void {
-    for (const slot of this.pendingByConn.values()) clearTimeout(slot.timer)
-    this.pendingByConn.clear()
     this.entries = []
-  }
-}
-
-export function createDriveVaultTap(vault: SecretVault, onError?: (reason: string) => void): { feed: (chunk: Buffer) => void; close: () => void } {
-  let failed = false
-  const driveBuf = vault.createDriveBuffer()
-  const failTap = (reason: string) => {
-    if (failed) return
-    failed = true
-    driveBuf.clear()
-    onError?.(reason)
-  }
-  const parser = new WsFrameParser(
-    msg => {
-      if (failed || msg.truncated) return
-      let parsed: any
-      try { parsed = JSON.parse(msg.head.toString('utf8')) } catch { return }
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.method !== 'string') return
-      driveBuf.onEvent(parsed.method, parsed.params)
-    },
-    reason => failTap(reason),
-    MAX_DRIVE_MSG,
-  )
-  return {
-    feed: (chunk: Buffer) => {
-      if (failed) return
-      try { parser.feed(chunk) } catch (e: any) { failTap(e?.message ?? 'tap exception') }
-    },
-    close: () => {
-      parser.close()
-      driveBuf.flush()
-    },
   }
 }

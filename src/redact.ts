@@ -10,7 +10,6 @@ export {
   buildBodyShape,
   buildFormBodyShape,
   isDataLikeKey,
-  isSensitiveContainerKey,
   isSensitiveKey,
   isSensitiveValue,
   isTokenShaped,
@@ -533,14 +532,10 @@ export function scrubDeep<T>(value: T, vault?: SecretVault, opts?: { skipTopLeve
 
 export function normalizePathForAuth(rawPath: string): string {
   // Split on '/' before percent-decoding so %2F inside a matrix parameter stays in-segment.
-  const rawSegs = rawPath.split('/')
   const parts: string[] = []
-  for (let i = 0; i < rawSegs.length; i++) {
-    const raw = rawSegs[i]
+  for (const raw of rawPath.split('/')) {
     if (!raw) continue
     const preStrip = raw.split(';')[0]
-    const swallowsNext = preStrip.toLowerCase() === 'formservice' && /;[^;=]+=$/.test(raw)
-    if (swallowsNext) i++
     const decoded = safeDecodeURIComponent(preStrip)
     for (const sub of decoded.split('/')) {
       if (!sub || sub === '.') continue

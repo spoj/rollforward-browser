@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { CdpSessionTap, WsFrameParser, createDriveVaultTap, type CdpEntry } from '../src/cdp-tap.ts'
+import { CdpSessionTap, WsFrameParser, type CdpEntry } from '../src/cdp-tap.ts'
 import { SecretVault } from '../src/redact.ts'
 
 function encodeWsFrame(payload: Buffer, opts: { fin?: boolean; opcode?: number; mask?: boolean; rsv?: number } = {}): Buffer {
@@ -54,8 +54,8 @@ test('WsFrameParser handles 1-byte splits, FIN=0 fragmentation with interleaved 
   assert.equal(msgs[1].head.length, 65_536)
 })
 
-test('CDP tap fails closed via onError on protocol violations and flags oversized frames as high severity', () => {
-  const tap = new CdpSessionTap({ isLive: () => false, coalesceMs: 10 })
+test('CDP tap fails closed via onError on protocol violations and bounds oversized frames uniformly', () => {
+  const tap = new CdpSessionTap({ isLive: () => false })
   const errors: string[] = []
 
   const c1 = tap.attachConnection({ onError: r => errors.push(r) })
@@ -71,91 +71,102 @@ test('CDP tap fails closed via onError on protocol violations and flags oversize
   tap.seal()
   assert.equal(errors.length, 2, 'non-zero RSV and unmasked frame both fail closed via onError')
   const entries = tap.entries.filter((e): e is CdpEntry => e.rec !== '_tap.summary')
-  assert.ok(entries.some(e => e.method === '_tap.oversized' && e.severity === 'high' && e.summary?.bytes === bigPayload.length))
+  assert.ok(entries.some(e => e.method === '_tap.oversized' && e.bytes === bigPayload.length && e.innerMethod === 'Runtime.evaluate'))
   assert.ok(!entries.some(e => e.method === '_tap.disabled'), 'no _tap.disabled passthrough')
 })
 
-test('CdpSessionTap emits uniform fnLen/fnHash64/argCount, input length-only, names-only storage/headers, recursion limit, coalescing, and duplicate-key ambiguity', () => {
+test('CdpSessionTap emits uniform bounded records with bytes/sha256 on eval/script, files on upload, sanitized nav URL, and bounded Target.sendMessageToTarget unwrap', () => {
   let uploadTriggered = 0
   const tap = new CdpSessionTap({
     isLive: () => false,
-    coalesceMs: 40,
     onFileUpload: () => { uploadTriggered++ },
   })
   const conn = tap.attachConnection()
   const send = (obj: unknown) => conn.feed(encodeWsFrame(Buffer.from(JSON.stringify(obj))))
 
+  const fnDecl = '(u, ...a) => u.evaluate(...a)'
+  const evalExpr = '1 + 1'
   send({
-    id: 1, sessionId: 's1', method: 'Runtime.callFunctionOn',
-    params: { functionDeclaration: '(u, ...a) => u.evaluate(...a)', arguments: [{ value: 1 }, { value: 'secret' }] },
+    id: 1, sessionId: 'a1', method: 'Runtime.callFunctionOn',
+    params: { functionDeclaration: fnDecl, arguments: [{ value: 1 }, { value: 'secret' }] },
   })
-  send({ id: 2, sessionId: 's1', method: 'Input.insertText', params: { text: 'TopSecretPassword' } })
-  send({ id: 3, sessionId: 's1', method: 'DOM.setFileInputFiles', params: { files: ['/tmp/invoice.pdf'] } })
-  send({ id: 4, sessionId: 's1', method: 'Network.setExtraHTTPHeaders', params: { headers: { Authorization: 'Bearer secret123', 'X-Trace': '1' } } })
-  send({ id: 5, sessionId: 's1', method: 'DOMStorage.setDOMStorageItem', params: { key: 'auth_state', value: 'raw-token-value' } })
-  send({ id: 6, sessionId: 's1', method: 'Page.navigate', params: { url: 'javascript:alert(1)' } })
-  send({ id: 7, sessionId: 's1', method: 'DOM.setAttributeValue', params: { name: 'onclick', value: 'steal()' } })
+  send({ id: 2, sessionId: 'a1', method: 'Runtime.evaluate', params: { expression: evalExpr } })
+  send({ id: 3, sessionId: 'a1', method: 'Input.insertText', params: { text: 'TopSecretPassword' } })
+  send({ id: 4, sessionId: 'a1', method: 'DOM.setFileInputFiles', params: { files: ['/tmp/invoice.pdf'] } })
+  send({ id: 5, sessionId: 'a1', method: 'Network.setExtraHTTPHeaders', params: { headers: { Authorization: 'Bearer secret123', 'X-Trace': '1' } } })
+  send({ id: 6, sessionId: 'a1', method: 'DOMStorage.setDOMStorageItem', params: { key: 'auth_state', value: 'raw-token-value' } })
+  send({ id: 7, sessionId: 'a1', method: 'Page.navigate', params: { url: 'javascript:alert(1)' } })
 
   const inner = JSON.stringify({ id: 8, method: 'Page.reload' })
-  send({ id: 9, method: 'Target.sendMessageToTarget', params: { sessionId: 'nested-1', message: inner } })
+  send({ id: 9, method: 'Target.sendMessageToTarget', params: { sessionId: 'beef01', message: inner } })
   const deep3 = JSON.stringify({ method: 'Target.sendMessageToTarget', params: { message: JSON.stringify({ method: 'Target.sendMessageToTarget', params: { message: inner } }) } })
   send({ id: 10, method: 'Target.sendMessageToTarget', params: { message: deep3 } })
 
   for (let i = 0; i < 3; i++) {
-    send({ id: 20 + i, sessionId: 's1', method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', button: 'left', x: 100, y: 200 } })
+    send({ id: 20 + i, sessionId: 'a1', method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', button: 'left', x: 100, y: 200 } })
   }
-
-  conn.feed(encodeWsFrame(Buffer.from('{"id":30,"method":"Page.reload","method":"Runtime.evaluate","params":{"expression":"1+1"}}')))
+  send({ id: 30, sessionId: 'opaque-secret-sid', method: 'Page.reload' })
   tap.seal()
 
   assert.equal(uploadTriggered, 1)
   const entries = tap.entries.filter((e): e is CdpEntry => e.rec !== '_tap.summary')
 
   const callFn = entries.find(e => e.method === 'Runtime.callFunctionOn')!
-  assert.equal(typeof callFn.summary?.fnLen, 'number')
-  assert.equal(typeof callFn.summary?.fnHash64, 'string')
-  assert.equal(callFn.summary?.argCount, 2)
-  assert.equal(callFn.summary?.wrapper, undefined)
+  assert.equal(callFn.bytes, Buffer.byteLength(fnDecl, 'utf8'))
+  assert.equal(callFn.sha256, crypto.createHash('sha256').update(fnDecl).digest('hex'))
+  assert.equal(callFn.cdpSession, 'a1')
   assert.ok(!JSON.stringify(callFn).includes('secret'))
 
+  const evalRec = entries.find(e => e.method === 'Runtime.evaluate')!
+  assert.equal(evalRec.bytes, Buffer.byteLength(evalExpr, 'utf8'))
+  assert.equal(evalRec.sha256, crypto.createHash('sha256').update(evalExpr).digest('hex'))
+
   const ins = entries.find(e => e.method === 'Input.insertText')!
-  assert.deepEqual(ins.summary, { len: 'TopSecretPassword'.length })
+  assert.equal(ins.method, 'Input.insertText')
+  assert.equal(ins.cdpSession, 'a1')
   assert.ok(!JSON.stringify(ins).includes('TopSecretPassword'))
 
+  const upload = entries.find(e => e.method === 'DOM.setFileInputFiles')!
+  assert.deepEqual(upload.files, ['/tmp/invoice.pdf'])
+
   const hdrs = entries.find(e => e.method === 'Network.setExtraHTTPHeaders')!
-  assert.deepEqual(hdrs.summary, { headerNames: ['Authorization', 'X-Trace'] })
   assert.ok(!JSON.stringify(hdrs).includes('secret123'))
 
   const domSt = entries.find(e => e.method === 'DOMStorage.setDOMStorageItem')!
-  assert.deepEqual(domSt.summary, { key: 'auth_state' })
   assert.ok(!JSON.stringify(domSt).includes('raw-token-value'))
 
-  assert.equal(entries.find(e => e.method === 'Page.navigate')!.severity, 'high')
-  assert.equal(entries.find(e => e.method === 'DOM.setAttributeValue')!.severity, 'high')
-  assert.equal(entries.find(e => e.method === 'Input.dispatchMouseEvent')!.count, 3)
-  assert.ok(entries.some(e => e.ambiguous === true && e.severity === 'high'))
+  const nav = entries.find(e => e.method === 'Page.navigate')!
+  assert.equal(nav.url, 'javascript:[REDACTED]')
+
+  assert.ok(entries.some(e => e.method === 'Page.reload' && e.cdpSession === 'beef01'))
+  assert.ok(entries.some(e => e.method === 'Page.reload' && e.cdpSession?.startsWith('sid:')))
+  assert.ok(!JSON.stringify(entries).includes('opaque-secret-sid'))
+  assert.ok(entries.some(e => e.method === 'Target.sendMessageToTarget' && e.depthLimited === true))
+  assert.equal(entries.filter(e => e.method === 'Input.dispatchMouseEvent').length, 3)
+
   const summary = tap.entries.find(e => e.rec === '_tap.summary') as any
   assert.equal(summary.depthLimited, 1)
 })
 
 test('drive tap records commands in CDP log with live: true AND populates SecretVault without leaking typed secrets', () => {
   const vault = new SecretVault()
-  const tap = new CdpSessionTap({ vault, isLive: () => false, coalesceMs: 10 })
-  const drive = tap.attachConnection({ live: true, driveVault: true })
-  drive.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: 'Input.insertText', params: { text: '654321' } }))))
-  drive.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 2, method: 'Page.navigate', params: { url: 'https://app.example/pay?code=654321' } }))))
-  drive.close()
+  const tap = new CdpSessionTap({ vault, isLive: () => false })
+  const drive1 = tap.attachConnection({ live: true, driveVault: true })
+  drive1.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: 'Input.insertText', params: { text: '654321' } }))))
+  drive1.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 2, method: 'Page.navigate', params: { url: 'https://app.example/pay?code=654321' } }))))
+  drive1.close()
 
-  // Separate drive-only vault tap also keeps isolated buffers
-  const d2 = createDriveVaultTap(vault)
-  d2.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: 'Input.insertText', params: { text: 'AlphaPass' } }))))
-  d2.close()
+  // Second concurrent/separate drive connection keeps its own isolated DriveInputBuffer
+  const drive2 = tap.attachConnection({ live: true, driveVault: true })
+  drive2.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: 'Input.insertText', params: { text: 'AlphaPass' } }))))
+  drive2.close()
 
   tap.seal()
   const entries = tap.entries.filter((e): e is CdpEntry => e.rec !== '_tap.summary')
-  assert.ok(entries.length >= 2)
+  assert.equal(entries.length, 3)
   assert.ok(entries.every(e => e.live === true), 'every /view/drive entry carries live: true')
   assert.ok(!JSON.stringify(entries).includes('654321'), 'typed secret never appears in CDP log')
+  assert.ok(!JSON.stringify(entries).includes('AlphaPass'), 'second drive secret never appears in CDP log')
   assert.equal(vault.scrub('code=654321 pw=AlphaPass').text, 'code=[REDACTED:vault] pw=[REDACTED:vault]')
 })
 
@@ -165,7 +176,7 @@ test('nav URL sanitization and method/entry bounds prevent secret leaks and memo
   vault.addTrustedDrive('MyMimeSec')
   vault.addTrustedDrive('MySecScheme')
 
-  const tap = new CdpSessionTap({ vault, isLive: () => false, coalesceMs: 10, maxEntries: 50 })
+  const tap = new CdpSessionTap({ vault, isLive: () => false, maxEntries: 50 })
   const conn = tap.attachConnection()
 
   const navInputs = [
@@ -190,37 +201,35 @@ test('nav URL sanitization and method/entry bounds prevent secret leaks and memo
   for (const secret of ['mixedtenant99', 'mymimesec', 'mysecscheme', '<script>']) {
     assert.ok(!json.includes(secret), `CDP log leaked ${secret}`)
   }
+  assert.ok(tap.entries.length <= 51, 'entries bounded by maxEntries + _tap.summary')
   const summary = tap.entries.find(e => e.rec === '_tap.summary') as any
   assert.ok(Object.keys(summary.methodCounts).length <= 257)
   assert.equal(summary.methodCounts._unparsed, 1)
+  assert.ok(summary.droppedCdp > 0)
 })
 
-test('CdpSessionTap buckets secret/data-like method names (B-36) and propagates rawTotalBytes + outer ambiguous through Target.sendMessageToTarget (B-37)', () => {
-  const tap = new CdpSessionTap({ isLive: () => false, coalesceMs: 10 })
+test('CdpSessionTap buckets secret/data-like method names (B-36) and unwraps Target.sendMessageToTarget cleanly (B-37)', () => {
+  const tap = new CdpSessionTap({ isLive: () => false })
   const conn = tap.attachConnection()
 
-  // B-36: pattern secret and high-entropy data-like method names must never appear in methodCounts
+  // B-36: pattern secret and high-entropy data-like method names must never appear in methodCounts or entries
   const pat = 'ghp_1234567890abcdefghij123456'
   const highEnt = 'aB3dE9fG2hJ5kL8mN1pQ4rS7'
   conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: pat }))))
   conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 2, method: highEnt }))))
 
-  // B-37: large Runtime.callFunctionOn (small functionDeclaration, >16 KiB arguments) wrapped in Target.sendMessageToTarget
+  // B-37: large Runtime.callFunctionOn wrapped in Target.sendMessageToTarget never logs arguments
+  const fnDecl = '() => 1'
   const largeInner = JSON.stringify({
     id: 3,
     method: 'Runtime.callFunctionOn',
-    params: { functionDeclaration: '() => 1', arguments: [{ value: 'A'.repeat(20_000) }] },
+    params: { functionDeclaration: fnDecl, arguments: [{ value: 'A'.repeat(20_000) }] },
   })
   conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({
     id: 4,
     method: 'Target.sendMessageToTarget',
     params: { sessionId: 'deadbeef01', message: largeInner },
   }))))
-
-  // B-37: duplicate key on outer Target.sendMessageToTarget must propagate ambiguous + high severity to inner command
-  const smallInner = JSON.stringify({ id: 5, method: 'Page.reload' })
-  const dupOuter = `{"id":6,"id":7,"method":"Target.sendMessageToTarget","params":{"sessionId":"deadbeef02","message":${JSON.stringify(smallInner)}}}`
-  conn.feed(encodeWsFrame(Buffer.from(dupOuter)))
 
   tap.seal()
 
@@ -230,14 +239,11 @@ test('CdpSessionTap buckets secret/data-like method names (B-36) and propagates 
   assert.ok((summary.methodCounts._unknown_other ?? 0) >= 2)
   assert.ok(!JSON.stringify(tap.entries).includes(pat))
   assert.ok(!JSON.stringify(tap.entries).includes(highEnt))
+  assert.ok(!JSON.stringify(tap.entries).includes('AAAA'))
 
   const entries = tap.entries.filter((e): e is CdpEntry => e.rec !== '_tap.summary')
   const bigCall = entries.find(e => e.method === 'Runtime.callFunctionOn' && e.cdpSession === 'deadbeef01')
   assert.ok(bigCall, 'expected wrapped Runtime.callFunctionOn entry')
-  assert.equal(bigCall.severity, 'high', 'large wrapped callFunctionOn must escalate to high severity')
-
-  const dupReload = entries.find(e => e.method === 'Page.reload' && e.cdpSession === 'deadbeef02')
-  assert.ok(dupReload, 'expected wrapped Page.reload entry')
-  assert.equal(dupReload.ambiguous, true, 'outer duplicate-key ambiguity must propagate to inner command')
-  assert.equal(dupReload.severity, 'high', 'outer ambiguity must escalate inner command to high severity')
+  assert.equal(bigCall.bytes, Buffer.byteLength(fnDecl, 'utf8'))
+  assert.equal(bigCall.sha256, crypto.createHash('sha256').update(fnDecl).digest('hex'))
 })

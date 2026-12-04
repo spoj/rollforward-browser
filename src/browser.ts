@@ -18,7 +18,7 @@ import {
 } from './proxy.ts'
 import { SecretVault, isAuthUrl, sanitizeUrl, scrubDeep } from './redact.ts'
 
-export type ShotTrigger = 'nav' | 'load' | 'write' | 'download' | 'tab' | 'file-upload'
+export type ShotTrigger = 'nav' | 'write' | 'file-upload'
 
 export type AuditShot = {
   seq: number
@@ -38,7 +38,6 @@ export type HudEvent = {
   status?: number
   blocked?: string
   isWrite?: boolean
-  severity?: 'high'
   detail: string
 }
 
@@ -56,7 +55,7 @@ export type SealSnapshot = {
   }
 }
 
-const MAX_SHOTS = 60
+const MAX_SHOTS = 120
 const MAX_SINGLE_SHOT_BYTES = 5 * 1024 * 1024
 const MAX_SHOT_BYTES = 20 * 1024 * 1024
 const SHOT_SETTLE_MS = 500
@@ -64,7 +63,6 @@ const SHOT_MIN_INTERVAL_MS = 1_500
 const MAX_SHOTS_PAGE_BYTES = 8 * 1024 * 1024
 const LIVE_COOLDOWN_MS = 5_000
 const SEAL_STEP_TIMEOUT_MS = 10_000
-const HUD_CURSOR_STRIDE = 1_000_000
 
 const withTimeout = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> => {
   let timer: NodeJS.Timeout | undefined
@@ -158,7 +156,7 @@ export class BrowserSession {
   container: string
   internalNonce: string
   vault: SecretVault
-  cdpTap?: CdpSessionTap
+  cdpTap: CdpSessionTap
 
   private opts: BrowserSessionOptions
   private lastShotAt = 0
@@ -194,13 +192,11 @@ export class BrowserSession {
     this.vault = new SecretVault()
     this.vault.ingestTrustedHeaders(site.headers, site.via?.token)
 
-    if (this.auditV2.cdp !== false) {
-      this.cdpTap = new CdpSessionTap({
-        vault: this.vault,
-        isLive: () => this.isLiveOrCooldown(),
-        onFileUpload: () => this.scheduleShot(undefined, 'file-upload'),
-      })
-    }
+    this.cdpTap = new CdpSessionTap({
+      vault: this.vault,
+      isLive: () => this.isLiveOrCooldown(),
+      onFileUpload: () => this.scheduleShot(undefined, 'file-upload'),
+    })
   }
 
   registerUpgradeSocket(sock: net.Socket, internal = false): void {
@@ -233,15 +229,15 @@ export class BrowserSession {
     return a.length === b.length && crypto.timingSafeEqual(a, b)
   }
 
-  getActivity(after: number) {
-    const afterHttp = Math.floor(after / HUD_CURSOR_STRIDE)
-    const afterCdp = after % HUD_CURSOR_STRIDE
+  getActivity(opts: { httpAfter?: number; cdpAfter?: number } = {}) {
+    const afterHttp = Math.max(0, Math.floor(opts.httpAfter ?? 0))
+    const afterCdp = Math.max(0, Math.floor(opts.cdpAfter ?? 0))
     let writeCount = 0
     let blockedCount = 0
     let latestHttp = afterHttp
     let latestCdp = afterCdp
 
-    const raw: Array<Omit<HudEvent, 'n'> & { srcN: number }> = []
+    const raw: HudEvent[] = []
     const httpTail: V2Entry[] = []
     for (const r of this.log) {
       if (r.rec === '_summary' || r.rec === 'http_end') continue
@@ -251,10 +247,11 @@ export class BrowserSession {
       if (r.n > latestHttp) latestHttp = r.n
       if (r.n > afterHttp) httpTail.push(r)
     }
-    for (const e of httpTail.slice(-100)) {
+    const httpWindow = httpTail.slice(-100)
+    for (const e of httpWindow) {
       const detail = (e.authority ? `${e.authority}${e.path}` : e.path || '/').slice(0, 160)
       raw.push({
-        srcN: e.n,
+        n: e.n,
         t: e.t,
         kind: 'http',
         method: e.effectiveMethod ?? e.method,
@@ -266,49 +263,56 @@ export class BrowserSession {
     }
 
     const cdpTail: CdpEntry[] = []
-    for (const r of this.cdpTap?.entries ?? []) {
+    for (const r of this.cdpTap.entries) {
       if (r.rec === '_tap.summary' || r.live) continue
       if (r.n > latestCdp) latestCdp = r.n
       if (r.n > afterCdp) cdpTail.push(r)
     }
-    for (const e of cdpTail.slice(-100)) {
+    const cdpWindow = cdpTail.slice(-100)
+    for (const e of cdpWindow) {
       let hostPath = ''
-      if (typeof e.summary?.url === 'string') {
-        const parsed = URL.parse(e.summary.url)
-        if (parsed) {
+      if (typeof e.url === 'string' && e.url) {
+        const parsed = URL.parse(e.url)
+        if (parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
           const san = sanitizeUrl(parsed)
           hostPath = ` ${san.authority}${san.path}`
+        } else {
+          hostPath = ` ${e.url}`
         }
       }
       raw.push({
-        srcN: e.n,
+        n: e.n,
         t: e.t,
         kind: 'cdp',
         method: e.method,
-        ...(e.severity && { severity: e.severity }),
         detail: `${e.method}${hostPath}`.slice(0, 160),
       })
     }
 
-    raw.sort((a, b) => a.t.localeCompare(b.t))
-    let h = afterHttp
-    let c = afterCdp
-    const merged: HudEvent[] = raw.map(({ srcN, ...rest }) => {
-      if (rest.kind === 'http') h = Math.max(h, srcN)
-      else c = Math.max(c, srcN)
-      return { n: h * HUD_CURSOR_STRIDE + c, ...rest }
-    })
+    raw.sort((a, b) => a.t.localeCompare(b.t) || a.n - b.n)
+    const events: HudEvent[] = []
+    let bytes = 128
+    const maxBytes = 256 * 1024
+    const tail = raw.slice(-100)
+    for (const ev of tail) {
+      const size = Buffer.byteLength(JSON.stringify(ev), 'utf8') + 1
+      if (events.length > 0 && bytes + size > maxBytes) break
+      events.push(ev)
+      bytes += size
+    }
+    const dropped =
+      Math.max(0, httpTail.length - httpWindow.length) +
+      Math.max(0, cdpTail.length - cdpWindow.length) +
+      Math.max(0, raw.length - events.length)
 
-    const cur = latestHttp * HUD_CURSOR_STRIDE + latestCdp
-    const p = page(merged, e => e.n, cur, after, 100, 256 * 1024, 0)
     return {
       live: this.drivers > 0,
-      oldestCursor: p.oldestCursor,
-      nextCursor: p.nextCursor,
-      dropped: p.dropped,
+      httpCursor: latestHttp,
+      cdpCursor: latestCdp,
+      dropped,
       writeCount,
       blockedCount,
-      events: p.entries,
+      events,
     }
   }
 
@@ -346,9 +350,8 @@ export class BrowserSession {
       if (state) this.vault.ingestStorageState(state)
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 })
       const proxyOpts = {
-        auditV2: this.auditV2,
         vault: this.vault,
-        getCdpCursor: () => this.cdpTap?.currentCursor ?? 0,
+        getCdpCursor: () => this.cdpTap.currentCursor,
         isLiveOrCooldown: () => this.isLiveOrCooldown(),
         byteBudget: this.opts.byteBudget,
       }
@@ -410,10 +413,8 @@ export class BrowserSession {
       if (this.audit) {
         const watch = (p: Page) => {
           p.on('framenavigated', f => { if (f === p.mainFrame()) this.scheduleShot(p, 'nav') })
-          p.on('load', () => this.scheduleShot(p, 'load'))
-          p.on('download', () => this.scheduleShot(p, 'download'))
         }
-        ctx.on('page', p => { watch(p); this.scheduleShot(p, 'tab') })
+        ctx.on('page', p => { watch(p); this.scheduleShot(p, 'nav') })
         for (const p of ctx.pages()) watch(p)
       }
       if (this.site.start_url) {
@@ -492,7 +493,7 @@ export class BrowserSession {
         url: sanUrl,
         trigger,
         httpCursor: this.proxy?.controller.getCurrentCursor() ?? 0,
-        cdpCursor: this.cdpTap?.currentCursor ?? 0,
+        cdpCursor: this.cdpTap.currentCursor,
         jpeg,
       })
       this.shotBytes += jpeg.length
@@ -551,7 +552,7 @@ export class BrowserSession {
       } catch {}
     }
 
-    const cSnap = this.cdpTap?.seal() ?? { cdpCursor: 0, droppedCdp: 0 }
+    const cSnap = this.cdpTap.seal()
 
     this.sealedSnapshot = {
       sealed: true,
@@ -571,7 +572,7 @@ export class BrowserSession {
 
   reclaim() {
     this.proxy?.controller.clear()
-    this.cdpTap?.clear()
+    this.cdpTap.clear()
     this.log.length = 0
     this.shots = []
     this.shotBytes = 0

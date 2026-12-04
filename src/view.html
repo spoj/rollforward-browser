@@ -148,11 +148,11 @@ function render() {
 }
 
 // Polling Activity HUD (textContent-only, outside page DOM, suppressed on ?drive & live driving)
-let hudCursor = 0, hudStopped = initialDrive, hudInFlight = false, hudTimer = null, hudOpen = false, hudItems = []
+let hudHttpCursor = 0, hudCdpCursor = 0, hudStopped = initialDrive, hudInFlight = false, hudTimer = null, hudOpen = false, hudItems = []
 
 function formatHudEvent(ev) {
   const ts = typeof ev.t === 'string' && ev.t.length >= 19 ? ev.t.slice(11, 19) : ''
-  if (ev.kind === 'cdp') return `${ts} [CDP${ev.severity === 'high' ? '!' : ''}] ${ev.detail || ev.method || ''}`
+  if (ev.kind === 'cdp') return `${ts} [CDP] ${ev.detail || ev.method || ''}`
   const status = ev.status ? ` ${ev.status}` : ''
   const blk = ev.blocked ? ` BLOCKED(${ev.blocked})` : ''
   return `${ts} ${ev.method || 'HTTP'}${status}${blk} ${ev.detail || ''}`
@@ -163,14 +163,16 @@ function renderHud(data) {
   if (data) {
     hudCounts.textContent = `writes: ${data.writeCount ?? 0} | blocked: ${data.blockedCount ?? 0}${data.dropped ? ` | dropped: ${data.dropped}` : ''}`
     if (Array.isArray(data.events) && data.events.length) {
-      for (const ev of data.events) hudItems.push(ev)
+      for (const ev of data.events) {
+        if (!hudItems.some(x => x.kind === ev.kind && x.n === ev.n && x.t === ev.t)) hudItems.push(ev)
+      }
       if (hudItems.length > 100) hudItems = hudItems.slice(-100)
     }
     const latest = hudItems.at(-1)
     hudSummary.textContent = data.live ? 'Live control active (paused)' : latest ? formatHudEvent(latest) : 'Activity (idle)'
     const rows = hudItems.slice(-50).reverse().map(ev => {
       const div = document.createElement('div')
-      div.className = 'hud-row' + (ev.blocked ? ' blocked' : ev.severity === 'high' ? ' high' : ev.isWrite ? ' write' : '')
+      div.className = 'hud-row' + (ev.blocked ? ' blocked' : ev.isWrite ? ' write' : '')
       div.textContent = formatHudEvent(ev)
       return div
     })
@@ -190,7 +192,10 @@ async function pollHud() {
   if (hudStopped || driving || hudInFlight) return
   hudInFlight = true
   try {
-    const res = await fetch(new URL(`view/activity?after=${hudCursor}`, location.href).href, { cache: 'no-store' })
+    const u = new URL('view/activity', location.href)
+    u.searchParams.set('httpAfter', String(hudHttpCursor))
+    u.searchParams.set('cdpAfter', String(hudCdpCursor))
+    const res = await fetch(u.href, { cache: 'no-store' })
     if (res.status === 404 || res.status === 401 || res.status === 403) {
       hudStopped = true
       hud.hidden = true
@@ -198,7 +203,8 @@ async function pollHud() {
     }
     if (res.ok) {
       const data = await res.json()
-      if (typeof data.nextCursor === 'number') hudCursor = data.nextCursor
+      if (typeof data.httpCursor === 'number') hudHttpCursor = data.httpCursor
+      if (typeof data.cdpCursor === 'number') hudCdpCursor = data.cdpCursor
       renderHud(data)
     }
   } catch {

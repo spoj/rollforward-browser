@@ -175,7 +175,6 @@ function createPrefixTee(
 
 export type ProxyV2Options = {
   siteName?: string
-  auditV2?: AuditV2Config
   vault?: SecretVault
   getCdpCursor?: () => number
   isLiveOrCooldown?: () => boolean

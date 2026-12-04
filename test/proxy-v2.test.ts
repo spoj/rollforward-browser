@@ -70,7 +70,6 @@ async function setupHarness(t: any, proxyOpts?: ProxyV2Options, siteOverrides?: 
     ...siteOverrides,
   }
   const proxy = startProxy(sockPath, site, tlsKey, () => false, log, undefined, undefined, {
-    auditV2: { v: 2 },
     siteName: 'erp',
     ...proxyOpts,
   })
