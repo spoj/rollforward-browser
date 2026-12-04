@@ -31,7 +31,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const BASE64_HEX_RE = /^[A-Za-z0-9+/=_-]+$/
 
 export const SECRET_PATTERNS: RegExp[] = [
-  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/=._-]{8,}/gi,
   /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}\b/g,

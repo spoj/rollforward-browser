@@ -1,50 +1,35 @@
 import zlib from 'node:zlib'
 import {
-  isSensitiveValue,
-  scrubStructuralKey,
-  scrubText,
-  truncateUtf8HeadTail,
-} from './shared/redact.ts'
-import {
   MAX_PREFIX_BYTES,
-  classifyGraphqlQuery,
-  decodePathSegmentsStrict,
   extractSemanticWithBody,
-  isPlainRecord,
-  validateStructuralIdent,
   type Completeness,
-  type GraphqlOp,
   type SemanticAction,
 } from './shared/classify.ts'
 
 export {
   DESC_V,
-  E1_MUTATING_FORM_COMMANDS,
   EXTRACTOR_V,
   MAX_PREFIX_BYTES,
   SAFE_METHODS,
-  canonicalSqlPayload,
-  canonicalTargetPayload,
-  classifyGraphqlQuery,
-  classifySqlStatement,
-  computeSqlContextDigest,
-  computeTargetDigest,
+  buildScrubbedBodyPreview,
+  canonicalizeTargetPath,
   decodePathSegmentsStrict,
   decodeUtf8Prefix,
-  extractSharePointRestSubpath,
+  effectiveAuthority,
   hasBinaryMagic,
-  hasIfNoneMatchStar,
-  hasStrongIfMatch,
+  hasDeclaredJsonValuePrefix,
+  hasJsonOrIndeterminatePrefix,
   isBinaryContentType,
+  isPlainRecord,
+  isStructuredBody,
   normalizeContentType,
   parseSemanticMethods,
-  validateSharePointDeleteIds,
+  prepareExtractBody,
   type Completeness,
-  type GraphqlOp,
+  type PreparedExtractBody,
   type SafeRequestProjection as SharedSafeRequestProjection,
   type SemanticAction,
   type SemanticMethodInfo,
-  type SqlClassification,
 } from './shared/classify.ts'
 
 export type BodyOmittedReason =
@@ -53,8 +38,6 @@ export type BodyOmittedReason =
   | 'binary'
   | 'budget'
   | 'encoded'
-  | 'timeout'
-  | 'policy-profile'
 
 export type DecompressResult = {
   ok: boolean
@@ -118,32 +101,6 @@ export function decompressPrefix(
   }
 }
 
-const SOAP_BODY_OPEN_RE = /<(?:[\w.-]+:)?Body(?:\s[^<>]*)?>/i
-const SOAP_BODY_CHILD_RE = /<([\w.:-]+)/y
-
-export function extractSoapBodyRoot(xml: string): string | undefined {
-  const open = SOAP_BODY_OPEN_RE.exec(xml)
-  if (!open) return undefined
-  let pos = open.index + open[0].length
-  const len = xml.length
-  while (pos < len) {
-    const ch = xml.charCodeAt(pos)
-    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
-      pos++
-      continue
-    }
-    if (xml.startsWith('<!--', pos)) {
-      const end = xml.indexOf('-->', pos + 4)
-      if (end === -1) return undefined
-      pos = end + 3
-      continue
-    }
-    break
-  }
-  SOAP_BODY_CHILD_RE.lastIndex = pos
-  return SOAP_BODY_CHILD_RE.exec(xml)?.[1]
-}
-
 export type ExtractInput = {
   url: URL
   sanitizedPath: string
@@ -166,15 +123,12 @@ export type ExtractInput = {
 export type ExtractOutput = {
   actions: SemanticAction[]
   bodyShape?: Record<string, string>
-  graphqlOp?: GraphqlOp
   dupKeys?: true
   completeness: Completeness
   decodeComplete: boolean
   reqTrunc?: true
   reqOmitted?: BodyOmittedReason
 }
-
-const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/
 
 export function extractSemantic(input: ExtractInput): ExtractOutput {
   const reasons: string[] = [...(input.transportReasons ?? [])]
@@ -217,9 +171,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const hasBody = rawBuf.length > 0
     const effectiveBodyComplete = input.bodyComplete && decodeComplete
 
-    // Delegate shared core classification (ambiguous path encoding, SharePoint, /jderest/ & browser
-    // body-shape E1 AIS, binary/UTF-8/JSON parsing, bodyShape, dupKeys, REST fallback).
-    const { output: shared, body, genericFallback } = extractSemanticWithBody({
+    const { output: shared, body } = extractSemanticWithBody({
       url: input.url,
       sanitizedPath: input.sanitizedPath,
       method: input.method,
@@ -237,174 +189,27 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       isLive: input.isLive,
     })
 
-    const dupKeys = body.dupKeys
-    const fullyIntact = effectiveBodyComplete && !dupKeys
-    const defaultCov: SemanticAction['coverage'] = fullyIntact ? 'complete' : 'partial'
-
-    let actions = shared.actions
-    let extractStatus = shared.completeness.extract
-    let graphqlOp: GraphqlOp | undefined
-    const outReasons = [...(shared.completeness.reasons ?? [])]
-
-    // Browser-only classifiers run only when shared fell through to generic REST or empty actions.
-    if (genericFallback && !omitBody) {
-      const { decodedText, isJson, parsedJson, obj } = body
-      const decodedGqlPath = decodePathSegmentsStrict(input.url.pathname).decodedPath
-
-      // 1. GraphQL (never preempt wire or effective DELETE so DELETE reaches http_delete approval)
-      if (
-        input.method !== 'DELETE' &&
-        input.effectiveMethod !== 'DELETE' &&
-        (/(?:^|\/)graphql(?:\/|$)/i.test(decodedGqlPath) ||
-        (obj && (typeof obj.query === 'string' || (isPlainRecord(obj.extensions) && 'persistedQuery' in obj.extensions))) ||
-        (isJson && Array.isArray(parsedJson) && parsedJson.length > 0 && (
-          parsedJson.every(item => isPlainRecord(item) && ('query' in item || 'extensions' in item)) ||
-          parsedJson.some(item => isPlainRecord(item) && isPlainRecord(item.extensions) && 'persistedQuery' in item.extensions)
-        )))
-      ) {
-        const allItems = isJson && Array.isArray(parsedJson) ? parsedJson : obj ? [obj] : []
-        const batchTruncated = allItems.length > 16
-        if (batchTruncated) outReasons.push('batch-truncated')
-        const gqlActions: SemanticAction[] = []
-        const opsSeen: GraphqlOp[] = []
-
-        for (let idx = 0; idx < allItems.length; idx++) {
-          const rawItem = allItems[idx]
-          if (!isPlainRecord(rawItem)) {
-            opsSeen.push('mixed')
-            if (idx < 16) {
-              gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: input.sanitizedPath, coverage: 'unknown' })
-            }
-            continue
-          }
-          const qStr = typeof rawItem.query === 'string' ? rawItem.query : undefined
-          const opNameRaw = typeof rawItem.operationName === 'string' ? rawItem.operationName : undefined
-          const hasPersisted = isPlainRecord(rawItem.extensions) && 'persistedQuery' in rawItem.extensions
-          const safeOpName = validateStructuralIdent(opNameRaw, GQL_IDENT_RE)
-
-          let varKeys: string[] | undefined
-          if (idx < 16 && isPlainRecord(rawItem.variables)) {
-            varKeys = Object.keys(rawItem.variables).slice(0, 32).map(k => scrubStructuralKey(k))
-          }
-
-          if (!qStr && hasPersisted) {
-            opsSeen.push('persisted')
-            if (idx < 16) {
-              gqlActions.push({
-                family: 'graphql',
-                op: 'graphql:persisted',
-                resource: safeOpName ?? input.sanitizedPath,
-                details: { ...(varKeys && { variableKeys: varKeys }) },
-                coverage: 'persisted-query-unknown',
-              })
-            }
-            continue
-          }
-          if (qStr) {
-            const res = classifyGraphqlQuery(qStr, opNameRaw)
-            const itemOp: GraphqlOp = dupKeys ? 'mixed' : res.op
-            opsSeen.push(itemOp)
-            if (idx < 16) {
-              const safeNames = res.opNames.slice(0, 16).map(n => n === '<anonymous>' ? n : (validateStructuralIdent(n, GQL_IDENT_RE) ?? '<redacted>'))
-              const resource = safeOpName ?? (safeNames.length === 1 && safeNames[0] !== '<anonymous>' && safeNames[0] !== '<redacted>' ? safeNames[0] : input.sanitizedPath)
-              gqlActions.push({
-                family: 'graphql',
-                op: `graphql:${itemOp}`,
-                resource,
-                details: {
-                  opNames: safeNames,
-                  opKinds: res.opKinds.slice(0, 16),
-                  ...(varKeys && { variableKeys: varKeys }),
-                },
-                coverage: !fullyIntact || itemOp === 'mixed' || batchTruncated ? 'partial' : 'complete',
-              })
-            }
-          } else {
-            opsSeen.push('mixed')
-            if (idx < 16) {
-              gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: input.sanitizedPath, coverage: 'unknown' })
-            }
-          }
-        }
-
-        if (opsSeen.length === 0) {
-          if (input.isWrite) {
-            gqlActions.push({ family: 'graphql', op: 'graphql:mixed', resource: input.sanitizedPath, coverage: 'unknown' })
-          }
-          graphqlOp = 'mixed'
-          extractStatus = 'opaque'
-        } else if (opsSeen.includes('persisted')) {
-          graphqlOp = opsSeen.every(o => o === 'persisted') ? 'persisted' : 'mixed'
-          extractStatus = 'opaque'
-        } else if (opsSeen.every(o => o === 'query') && fullyIntact && !batchTruncated) {
-          graphqlOp = 'query'
-          extractStatus = 'complete'
-        } else if (opsSeen.every(o => o === 'mutation')) {
-          graphqlOp = 'mutation'
-          extractStatus = fullyIntact && !batchTruncated ? 'complete' : 'partial'
-        } else if (opsSeen.every(o => o === 'subscription')) {
-          graphqlOp = 'subscription'
-          extractStatus = fullyIntact && !batchTruncated ? 'complete' : 'partial'
-        } else {
-          graphqlOp = 'mixed'
-          extractStatus = 'partial'
-        }
-        actions = gqlActions
-      }
-
-      // 2. SOAP
-      else if (
-        input.hdr?.soapaction ||
-        ((input.reqType === 'text/xml' || input.reqType === 'application/soap+xml' || input.reqType === 'application/xml') &&
-          decodedText !== undefined &&
-          /<(?:[A-Za-z_][\w.-]*:)?Envelope[\s>]/i.test(decodedText))
-      ) {
-        const claimedRaw = input.hdr?.soapaction?.replace(/^"(.*)"$/, '$1')
-        const bodyRootRaw = decodedText ? extractSoapBodyRoot(decodedText) : undefined
-        let soapAction: string | undefined
-        if (claimedRaw && !isSensitiveValue(claimedRaw)) {
-          const s = truncateUtf8HeadTail(scrubText(claimedRaw).text, 128)
-          if (!isSensitiveValue(s)) soapAction = s
-        }
-        const bodyRoot = validateStructuralIdent(bodyRootRaw, /^[A-Za-z_][\w.-]{0,47}(?::[A-Za-z_][\w.-]{0,47})?$/)
-        const rootLocal = bodyRoot?.includes(':') ? bodyRoot.split(':')[1] : bodyRoot
-        const actionMismatch = Boolean(soapAction && rootLocal && !soapAction.toLowerCase().includes(rootLocal.toLowerCase()))
-        actions = [{
-          family: 'soap',
-          op: `soap:${bodyRoot || soapAction || 'unknown'}`,
-          resource: input.sanitizedPath,
-          details: {
-            ...(soapAction && { soapAction }),
-            ...(bodyRoot && { bodyRootQName: bodyRoot }),
-            ...(actionMismatch && { actionMismatch: true }),
-          },
-          coverage: defaultCov,
-        }]
-        extractStatus = bodyRoot || soapAction ? (fullyIntact ? 'complete' : 'partial') : 'opaque'
-      }
-    }
-
     let reqTrunc: true | undefined
     let reqOmitted: BodyOmittedReason | undefined
     if (input.isWrite && (hadBody || input.isLive || input.isAuth)) {
       if (input.isLive) reqOmitted = 'live'
       else if (input.isAuth) reqOmitted = 'auth-url'
       else if (body.isBinary) reqOmitted = 'binary'
-      else reqOmitted = 'policy-profile'
     }
     if (!omitBody && (!input.bodyComplete || !decodeComplete) && (hasBody || input.transport === 'truncated')) {
       reqTrunc = true
     }
 
+    const outReasons = shared.completeness.reasons ?? []
+
     return {
-      actions,
+      actions: shared.actions,
       ...(!omitBody && shared.bodyShape && Object.keys(shared.bodyShape).length > 0 && { bodyShape: shared.bodyShape }),
-      ...(graphqlOp && { graphqlOp }),
-      ...(dupKeys && { dupKeys: true as const }),
+      ...(shared.dupKeys && { dupKeys: true as const }),
       completeness: {
         transport: input.transport,
         decode: decodeStatus,
-        extract: extractStatus,
+        extract: shared.completeness.extract,
         ...(outReasons.length > 0 && { reasons: outReasons }),
       },
       decodeComplete,

@@ -2,15 +2,15 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import zlib from 'node:zlib'
 import {
-  classifyGraphqlQuery,
+  buildScrubbedBodyPreview,
+  decodePathSegmentsStrict,
   decompressPrefix,
   extractSemantic,
-  extractSoapBodyRoot,
   normalizeContentType,
 } from '../src/extract.ts'
 
-test('E1 AIS extractor captures formName, action, and formActions controlIDs without leaking free-text values', () => {
-  const payload = JSON.stringify({
+test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML, and upgrade requests without app extractors or bodyPreview', () => {
+  const jsonPayload = JSON.stringify({
     formName: 'P0411_W0411A',
     version: 'ZJDE0001',
     formServiceAction: 'U',
@@ -19,123 +19,59 @@ test('E1 AIS extractor captures formName, action, and formActions controlIDs wit
       { command: 'DoAction', controlID: '12' },
     ],
   })
-  const res = extractSemantic({
-    url: new URL('https://e1.example/jderest/v2/formservice'),
+  const jsonRes = extractSemantic({
+    url: new URL('https://app.example/jderest/v2/formservice'),
     sanitizedPath: '/jderest/v2/formservice',
     method: 'POST',
     effectiveMethod: 'POST',
     kind: 'http',
     rawHeaders: {},
     reqType: 'application/json',
-    decodedBuf: Buffer.from(payload),
+    decodedBuf: Buffer.from(jsonPayload),
     bodyComplete: true,
     transport: 'complete',
     isWrite: true,
     isAuth: false,
     isLive: false,
   })
-  assert.equal(res.actions.length, 1)
-  assert.equal(res.actions[0].family, 'e1-ais')
-  assert.equal(res.actions[0].op, 'formservice:U')
-  assert.equal(res.actions[0].resource, 'P0411_W0411A')
-  assert.deepEqual(res.actions[0].details?.formActions, [
-    { command: 'SetControlValue', controlID: '18' },
-    { command: 'DoAction', controlID: '12' },
+  assert.deepEqual(jsonRes.actions, [
+    { family: 'rest', op: 'rest:POST', resource: '/jderest/v2/formservice', coverage: 'complete' },
   ])
-  assert.equal(res.reqOmitted, 'policy-profile')
-  assert.ok(!JSON.stringify(res.actions).includes('ACME Corp'))
-  assert.equal(res.bodyShape?.['formActions[].value'], 'string')
+  assert.equal(jsonRes.reqOmitted, undefined)
+  assert.equal(jsonRes.reqTrunc, undefined)
+  assert.equal(jsonRes.decodeComplete, true)
+  assert.deepEqual(jsonRes.completeness, { transport: 'complete', decode: 'complete', extract: 'complete' })
+  assert.equal(jsonRes.bodyShape?.['formName'], 'string')
+  assert.equal(jsonRes.bodyShape?.['formActions[].value'], 'string')
+  assert.ok(!JSON.stringify(jsonRes).includes('ACME Corp'))
+  assert.equal('bodyPreview' in jsonRes, false, 'browser ExtractOutput must never carry bodyPreview')
+  assert.equal('graphqlOp' in jsonRes, false)
 
-  // Browser-only body-shape E1 detection still works on non-/jderest/ paths
-  const byShape = extractSemantic({
-    url: new URL('https://e1.example/custom/endpoint'),
-    sanitizedPath: '/custom/endpoint',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(payload),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(byShape.actions[0].family, 'e1-ais')
-  assert.equal(byShape.actions[0].op, 'ais:U')
-  assert.equal(byShape.actions[0].resource, 'P0411_W0411A')
-})
-
-test('SharePoint extractor handles overrides, sanitizedPath offsets, strong If-Match, and marks $batch opaque', () => {
-  const item = extractSemantic({
-    url: new URL("https://tenant.sharepoint.com/sites/aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW/_api/web/lists/getbytitle('Invoices')/items(42)"),
-    sanitizedPath: "/sites/[REDACTED:seg]/_api/web/lists/getbytitle('Invoices')/items(42)",
-    method: 'POST',
-    effectiveMethod: 'DELETE',
-    kind: 'http',
-    hdr: { 'x-http-method': 'DELETE' },
-    rawHeaders: { 'if-match': '"etag-1"', 'x-requestdigest': 'tok' },
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({ __metadata: { type: 'SP.Data.InvoicesListItem' } })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(item.actions[0].family, 'sharepoint')
-  assert.equal(item.actions[0].op, 'sharepoint:DELETE')
-  assert.equal(item.actions[0].resource, "/_api/web/lists/getbytitle('Invoices')/items(42)")
-  assert.equal(item.actions[0].details?.override, 'DELETE')
-  assert.equal(item.actions[0].details?.hasIfMatch, true)
-  assert.equal(item.actions[0].details?.metadataType, 'SP.Data.InvoicesListItem')
-
-  const wildcard = extractSemantic({
-    url: new URL("https://tenant.sharepoint.com/_api/web/lists/getbytitle('Invoices')/items(42)"),
+  // Method-override effectiveMethod flows cleanly into rest:<effectiveMethod>
+  const delRes = extractSemantic({
+    url: new URL("https://tenant.example/_api/web/lists/getbytitle('Invoices')/items(42)"),
     sanitizedPath: "/_api/web/lists/getbytitle('Invoices')/items(42)",
     method: 'POST',
     effectiveMethod: 'DELETE',
     kind: 'http',
     hdr: { 'x-http-method': 'DELETE' },
-    rawHeaders: { 'if-match': '*', 'x-requestdigest': 'tok' },
+    rawHeaders: { 'if-match': '"etag-1"' },
     reqType: 'application/json',
-    decodedBuf: Buffer.from('{}'),
+    decodedBuf: Buffer.from(JSON.stringify({ id: 42 })),
     bodyComplete: true,
     transport: 'complete',
     isWrite: true,
     isAuth: false,
     isLive: false,
   })
-  assert.equal(wildcard.actions[0].details?.hasIfMatch, false)
+  assert.deepEqual(delRes.actions, [
+    { family: 'rest', op: 'rest:DELETE', resource: "/_api/web/lists/getbytitle('Invoices')/items(42)", coverage: 'complete' },
+  ])
+  assert.equal(delRes.reqOmitted, undefined)
+  assert.deepEqual(delRes.bodyShape, { id: 'number' })
 
-  const batch = extractSemantic({
-    url: new URL('https://tenant.sharepoint.com/_api/$batch'),
-    sanitizedPath: '/_api/$batch',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: { 'x-requestdigest': 'tok' },
-    reqType: 'multipart/mixed',
-    decodedBuf: Buffer.from('--batch_123\r\nDELETE /_api/web/items(1)'),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(batch.actions[0].coverage, 'opaque-batch')
-  assert.equal(batch.completeness.extract, 'opaque')
-})
-
-test('GraphQL classifier handles comments, strings, fragments, duplicate ops, persisted queries, and >16 batch late mutation', () => {
-  assert.equal(classifyGraphqlQuery('# mutation Fake {}\nquery GetUser { user(note: "mutation {}") { id } }', 'GetUser').op, 'query')
-  assert.equal(classifyGraphqlQuery('fragment F on User { id }\nmutation DeleteInvoice($id: ID!) { deleteInvoice(id: $id) }', 'DeleteInvoice').op, 'mutation')
-  assert.equal(classifyGraphqlQuery('{ viewer { login } }').op, 'query')
-  assert.equal(classifyGraphqlQuery('query X { a } mutation X { b }', 'X').op, 'mixed')
-  assert.equal(classifyGraphqlQuery('query A { a } mutation B { b }').op, 'mixed')
-
-  const persisted = extractSemantic({
+  // GraphQL-shaped JSON POST is treated as pure HTTP transport
+  const gqlRes = extractSemantic({
     url: new URL('https://app.example/graphql'),
     sanitizedPath: '/graphql',
     method: 'POST',
@@ -143,99 +79,315 @@ test('GraphQL classifier handles comments, strings, fragments, duplicate ops, pe
     kind: 'http',
     rawHeaders: {},
     reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({ operationName: 'ApprovePO', extensions: { persistedQuery: { sha256Hash: 'abc' } } })),
+    decodedBuf: Buffer.from(JSON.stringify({ operationName: 'ApprovePO', query: 'mutation ApprovePO { ok }', variables: { id: 1 } })),
     bodyComplete: true,
     transport: 'complete',
     isWrite: true,
     isAuth: false,
     isLive: false,
   })
-  assert.equal(persisted.graphqlOp, 'persisted')
-  assert.equal(persisted.actions[0].coverage, 'persisted-query-unknown')
+  assert.deepEqual(gqlRes.actions, [
+    { family: 'rest', op: 'rest:POST', resource: '/graphql', coverage: 'complete' },
+  ])
+  assert.equal('graphqlOp' in gqlRes, false)
+  assert.equal(gqlRes.reqOmitted, undefined)
+  assert.deepEqual(gqlRes.bodyShape, { operationName: 'string', query: 'string', 'variables.id': 'number' })
 
-  const batch = Array.from({ length: 18 }, (_, i) => ({
-    query: i === 17 ? 'mutation LateWrite { doWrite }' : `query Q${i} { ok }`,
-  }))
-  const gql = extractSemantic({
-    url: new URL('https://app.example/graphql'),
-    sanitizedPath: '/graphql',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify(batch)),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(gql.graphqlOp, 'mixed')
-  assert.equal(gql.actions.length, 16)
-})
-
-test('SOAP extractor parses Body root QName, flags SOAPAction mismatch, and stays linear on adversarial input', () => {
-  const xml = `<?xml version="1.0"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><!-- comment --><soapenv:Body><ns:ApproveVoucher><id>42</id></ns:ApproveVoucher></soapenv:Body></soapenv:Envelope>`
-  const res = extractSemantic({
-    url: new URL('https://bssv.example/VoucherManager'),
+  // XML / SOAP-shaped POST is treated as pure HTTP transport (no SOAP extractor)
+  const xmlRes = extractSemantic({
+    url: new URL('https://app.example/VoucherManager'),
     sanitizedPath: '/VoucherManager',
     method: 'POST',
     effectiveMethod: 'POST',
     kind: 'http',
-    hdr: { soapaction: '"ReadVoucher"' },
-    rawHeaders: {},
+    rawHeaders: { soapaction: '"ApproveVoucher"' },
     reqType: 'text/xml',
-    decodedBuf: Buffer.from(xml),
+    decodedBuf: Buffer.from('<soapenv:Envelope><soapenv:Body><ns:ApproveVoucher><id>42</id></ns:ApproveVoucher></soapenv:Body></soapenv:Envelope>'),
     bodyComplete: true,
     transport: 'complete',
     isWrite: true,
     isAuth: false,
     isLive: false,
   })
-  assert.equal(res.actions[0].family, 'soap')
-  assert.equal(res.actions[0].op, 'soap:ns:ApproveVoucher')
-  assert.equal(res.actions[0].details?.actionMismatch, true)
+  assert.deepEqual(xmlRes.actions, [
+    { family: 'rest', op: 'rest:POST', resource: '/VoucherManager', coverage: 'complete' },
+  ])
+  assert.equal(xmlRes.bodyShape, undefined)
+  assert.equal(xmlRes.reqOmitted, undefined)
 
-  for (const adversarial of ['<Body '.repeat(10_922), '<!--'.repeat(16_384)]) {
-    const t0 = performance.now()
-    extractSemantic({
-      url: new URL('https://bssv.example/VoucherManager'),
-      sanitizedPath: '/VoucherManager',
+  // Form-urlencoded body produces form bodyShape without leaking values
+  const formRes = extractSemantic({
+    url: new URL('https://app.example/submit'),
+    sanitizedPath: '/submit',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/x-www-form-urlencoded',
+    decodedBuf: Buffer.from('amount=42.5&approved=true&note=Confidential'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.deepEqual(formRes.bodyShape, { amount: 'number', approved: 'boolean', note: 'string' })
+  assert.ok(!JSON.stringify(formRes).includes('Confidential'))
+  assert.equal(formRes.reqOmitted, undefined)
+
+  // Read request (isWrite: false) emits no actions and extract: 'none'
+  const readRes = extractSemantic({
+    url: new URL('https://app.example/items'),
+    sanitizedPath: '/items',
+    method: 'GET',
+    effectiveMethod: 'GET',
+    kind: 'http',
+    rawHeaders: {},
+    bodyComplete: true,
+    transport: 'not-read',
+    isWrite: false,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.deepEqual(readRes.actions, [])
+  assert.deepEqual(readRes.completeness, { transport: 'not-read', decode: 'none', extract: 'none' })
+  assert.equal(readRes.reqOmitted, undefined)
+
+  // WebSocket upgrade emits upgrade:websocket
+  const wsRes = extractSemantic({
+    url: new URL('https://app.example/ws'),
+    sanitizedPath: '/ws',
+    method: 'GET',
+    effectiveMethod: 'GET',
+    kind: 'upgrade',
+    rawHeaders: {},
+    bodyComplete: false,
+    transport: 'not-read',
+    isWrite: false,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.deepEqual(wsRes.actions, [
+    { family: 'upgrade', op: 'upgrade:websocket', resource: '/ws', coverage: 'complete' },
+  ])
+  assert.deepEqual(wsRes.completeness, { transport: 'not-read', decode: 'none', extract: 'complete' })
+  assert.equal(wsRes.decodeComplete, true)
+})
+
+test('extractSemantic emits reqOmitted only on actual omission (live|auth-url|binary|encoded) and sets reqTrunc on truncation', () => {
+  // live omits bodyShape and records reqOmitted: 'live'
+  const liveRes = extractSemantic({
+    url: new URL('https://app.example/update'),
+    sanitizedPath: '/update',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({ secret: 'live-human-data' })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: true,
+  })
+  assert.equal(liveRes.reqOmitted, 'live')
+  assert.equal(liveRes.bodyShape, undefined)
+  assert.ok(liveRes.completeness.reasons?.includes('live'))
+  assert.ok(!JSON.stringify(liveRes).includes('live-human-data'))
+
+  // auth-url omits bodyShape and records reqOmitted: 'auth-url' (B-17)
+  const authRes = extractSemantic({
+    url: new URL('https://app.example/login'),
+    sanitizedPath: '/login',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/x-www-form-urlencoded',
+    decodedBuf: Buffer.from('MyRawSecretPass!2026&user=alice'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: true,
+    isLive: false,
+  })
+  assert.equal(authRes.bodyShape, undefined)
+  assert.equal(authRes.reqOmitted, 'auth-url')
+  assert.ok(authRes.completeness.reasons?.includes('auth-url'))
+  assert.ok(!JSON.stringify(authRes).includes('MyRawSecretPass'))
+
+  // binary PNG and multipart payloads omit bodyShape and record reqOmitted: 'binary'
+  for (const [label, reqType, buf, reason] of [
+    ['png magic', 'application/octet-stream', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'binary'],
+    ['multipart', 'multipart/mixed', Buffer.from('--batch_123\r\nDELETE /items/1'), 'multipart'],
+    ['invalid utf-8', 'text/plain', Buffer.from([0xff, 0xfe, 0xfd]), 'invalid-utf8'],
+  ] as const) {
+    const binRes = extractSemantic({
+      url: new URL('https://app.example/upload'),
+      sanitizedPath: '/upload',
       method: 'POST',
       effectiveMethod: 'POST',
       kind: 'http',
-      hdr: { soapaction: '"TestAction"' },
       rawHeaders: {},
-      reqType: 'text/xml',
-      decodedBuf: Buffer.from(adversarial),
+      reqType,
+      decodedBuf: buf,
       bodyComplete: true,
       transport: 'complete',
       isWrite: true,
       isAuth: false,
       isLive: false,
     })
-    assert.ok(performance.now() - t0 < 20)
+    assert.equal(binRes.reqOmitted, 'binary', label)
+    assert.equal(binRes.bodyShape, undefined, label)
+    assert.equal(binRes.completeness.extract, 'opaque', label)
+    assert.ok(binRes.completeness.reasons?.includes(reason), label)
+    assert.equal(binRes.actions[0].family, 'rest', label)
+    assert.equal(binRes.actions[0].coverage, 'partial', label)
   }
 
-  // Valid SOAP Body forms: prefixes, attributes, case-insensitivity, whitespace, comments
-  assert.equal(
-    extractSoapBodyRoot('<soapenv:Body id="b1" xmlns:ns="urn:x">\r\n  <!-- c1 --><!---->\t<!-- c2 -->\n  <ns:SubmitOrder><x/></ns:SubmitOrder></soapenv:Body>'),
-    'ns:SubmitOrder',
-  )
-  assert.equal(extractSoapBodyRoot('<BODY><Approve_1.2-3/></BODY>'), 'Approve_1.2-3')
-  assert.equal(extractSoapBodyRoot('<soap:Body><!-- unclosed <Op/>'), undefined)
-  assert.equal(extractSoapBodyRoot('<soap:Body><!--><Op/>'), undefined)
-  assert.equal(extractSoapBodyRoot('<soap:Body>  </soap:Body>'), undefined)
+  // Failed decompression records reqOmitted: 'encoded'
+  const badDecode = decompressPrefix(Buffer.from('not-gzip'), 'gzip', true)
+  const encRes = extractSemantic({
+    url: new URL('https://app.example/submit'),
+    sanitizedPath: '/submit',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-encoding': 'gzip' },
+    reqType: 'application/json',
+    decodedBuf: badDecode.buf,
+    decodeResult: badDecode,
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(encRes.reqOmitted, 'encoded')
+  assert.equal(encRes.decodeComplete, false)
+  assert.equal(encRes.completeness.decode, 'error')
+  assert.equal(encRes.completeness.extract, 'none')
+  assert.deepEqual(encRes.actions, [
+    { family: 'rest', op: 'rest:POST', resource: '/submit', coverage: 'unknown' },
+  ])
 
-  // Exponential ReDoS regression: repeated comments after <soap:Body> with no root tag
-  for (const redosInput of [
-    '<soap:Body>' + '<!-- --> '.repeat(40),
-    '<soap:Body>' + '<!-- --> '.repeat(40) + '</soap:Body>',
-  ]) {
-    const t0 = performance.now()
-    assert.equal(extractSoapBodyRoot(redosInput), undefined)
-    assert.ok(performance.now() - t0 < 50, 'extractSoapBodyRoot must run in linear time')
+  // Truncated JSON prefix sets reqTrunc: true, coverage: 'partial', json-like-prefix + json-parse-failed
+  const truncRes = extractSemantic({
+    url: new URL('https://app.example/bulk'),
+    sanitizedPath: '/bulk',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from('{"items":[{"id":1'),
+    bodyComplete: false,
+    transport: 'truncated',
+    transportReasons: ['>64KiB'],
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(truncRes.reqTrunc, true)
+  assert.equal(truncRes.reqOmitted, undefined)
+  assert.equal(truncRes.actions[0].coverage, 'partial')
+  assert.equal(truncRes.completeness.extract, 'opaque')
+  assert.ok(truncRes.completeness.reasons?.includes('>64KiB'))
+  assert.ok(truncRes.completeness.reasons?.includes('json-like-prefix'))
+  assert.ok(truncRes.completeness.reasons?.includes('json-parse-failed'))
+})
+
+test('extractSemantic handles dupKeys, malformed JSON, octet-stream JSON sniffing, and ambiguous path encoding', () => {
+  // Duplicate JSON keys mark dupKeys: true and downgrade coverage to partial
+  const dupRes = extractSemantic({
+    url: new URL('https://app.example/api'),
+    sanitizedPath: '/api',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from('{"action":"read","action":"delete"}'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(dupRes.dupKeys, true)
+  assert.equal(dupRes.reqOmitted, undefined)
+  assert.equal(dupRes.actions[0].family, 'rest')
+  assert.equal(dupRes.actions[0].op, 'rest:POST')
+  assert.equal(dupRes.actions[0].coverage, 'partial')
+  assert.equal(dupRes.completeness.extract, 'partial')
+  assert.ok(dupRes.completeness.reasons?.includes('dupKeys'))
+  assert.deepEqual(dupRes.bodyShape, { action: 'string' })
+
+  // Malformed JSON on application/json marks extract: 'opaque' without throwing extractor-error
+  const badJson = extractSemantic({
+    url: new URL('https://app.example/api'),
+    sanitizedPath: '/api',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from('{"broken":'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(badJson.completeness.extract, 'opaque')
+  assert.ok(badJson.completeness.reasons?.includes('json-parse-failed'))
+  assert.ok(!badJson.completeness.reasons?.includes('extractor-error'))
+  assert.equal(badJson.actions[0].op, 'rest:POST')
+  assert.equal(badJson.actions[0].coverage, 'partial')
+
+  // Complete JSON object labeled application/octet-stream still parses bodyShape cleanly
+  const octetJson = extractSemantic({
+    url: new URL('https://app.example/custom'),
+    sanitizedPath: '/custom',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.from(JSON.stringify({ payload: { version: 1, ok: true } })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(octetJson.reqOmitted, undefined)
+  assert.deepEqual(octetJson.bodyShape, { 'payload.version': 'number', 'payload.ok': 'boolean' })
+  assert.equal(octetJson.actions[0].op, 'rest:POST')
+  assert.equal(octetJson.actions[0].coverage, 'complete')
+
+  // Ambiguous path encoding (encoded slash/backslash, double-encoding, malformed %, raw dot-segment) fails closed
+  assert.equal(decodePathSegmentsStrict('/api/%2e%2e/admin').invalidEncoding, true)
+  for (const rawPath of ['/api/items%2Fdelete', '/api/%252e%252e/admin', '/api/%5cadmin', '/api/%zz']) {
+    const ambig = extractSemantic({
+      url: new URL(`https://app.example${rawPath}`),
+      sanitizedPath: rawPath,
+      method: 'POST',
+      effectiveMethod: 'POST',
+      kind: 'http',
+      rawHeaders: {},
+      bodyComplete: true,
+      transport: 'complete',
+      isWrite: true,
+      isAuth: false,
+      isLive: false,
+    })
+    assert.deepEqual(ambig.actions, [
+      { family: 'rest', op: 'ambiguous_path_encoding', resource: rawPath, coverage: 'unknown' },
+    ], rawPath)
+    assert.equal(ambig.completeness.extract, 'opaque', rawPath)
+    assert.ok(ambig.completeness.reasons?.includes('ambiguous-path-encoding'), rawPath)
   }
 })
 
@@ -279,340 +431,104 @@ test('sync decompressPrefix decodes gzip/deflate/br within 64 KiB and omits over
   assert.equal(normalizeContentType('application/ghp_1234567890abcdefghij123456'), 'application/<redacted>')
 })
 
-test('extractSemantic handles malformed /graphql batch elements without extractor-error (B-39)', () => {
-  for (const body of ['[null]', '[123]', '[{"query":"query Q { ok }"}, null, ["nested"]]']) {
-    const res = extractSemantic({
-      url: new URL('https://app.example/graphql'),
-      sanitizedPath: '/graphql',
-      method: 'POST',
-      effectiveMethod: 'POST',
-      kind: 'http',
-      rawHeaders: {},
-      reqType: 'application/json',
-      decodedBuf: Buffer.from(body),
-      bodyComplete: true,
-      transport: 'complete',
-      isWrite: true,
-      isAuth: false,
-      isLive: false,
-    })
-    assert.equal(res.graphqlOp, 'mixed', body)
-    assert.equal(res.decodeComplete, true, body)
-    assert.ok(!res.completeness.reasons?.includes('extractor-error'), `unexpected extractor-error for ${body}`)
-    assert.ok(res.actions.some(a => a.family === 'graphql' && a.op === 'graphql:mixed'), body)
-  }
-})
+test('buildScrubbedBodyPreview scrubs secrets across JSON, dup-key JSON, form, XML, and plain text while returning undefined for binary/empty', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890'
+  const ghp = 'ghp_1234567890abcdefghij123456'
 
-test('browser E1 body-shape classifier aggregates nested formActions past empty root [], handles whitespace-padded commands (B-05)', () => {
-  const shadowed = extractSemantic({
-    url: new URL('https://e1.example/custom/ais'),
-    sanitizedPath: '/custom/ais',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({
-      formName: 'P0411_W0411A',
-      formServiceAction: 'R',
-      formActions: [],
-      formRequest: {
-        actionRequest: {
-          formActions: [{ command: ' DoAction ', controlID: '12' }],
-        },
-      },
+  // JSON: preserves ordinary fields, redacts sensitive keys/containers, embedded URL creds, and secret tokens
+  const jsonPreview = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({
+      action: 'approve',
+      amount: 125.5,
+      password: 'top-secret-password-999',
+      credentials: { user: 'svc', pin: '1234' },
+      callback: `https://alice:hunter2@hook.example/cb?code=999111&ok=1#frag-secret`,
+      note: `Authorization: Bearer ${jwt} and ${ghp}`,
     })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(shadowed.actions.length, 1)
-  assert.equal(shadowed.actions[0].family, 'e1-ais')
-  assert.equal(shadowed.actions[0].details?.hasMutatingFormAction, true)
-  assert.equal(shadowed.actions[0].details?.malformedE1Action, true)
-  assert.deepEqual(shadowed.actions[0].details?.mutatingForms, ['P0411_W0411A'])
-  assert.deepEqual(shadowed.actions[0].details?.formActions, [{ command: 'DoAction', controlID: '12' }])
-})
+    'application/json',
+  )
+  assert.ok(jsonPreview)
+  const parsedJson = JSON.parse(jsonPreview)
+  assert.equal(parsedJson.action, 'approve')
+  assert.equal(parsedJson.amount, 125.5)
+  assert.equal(parsedJson.password, '[REDACTED]')
+  assert.equal(parsedJson.credentials, '[REDACTED]')
+  assert.ok(!jsonPreview.includes('top-secret-password-999'))
+  assert.ok(!jsonPreview.includes('hunter2'))
+  assert.ok(!jsonPreview.includes('999111'))
+  assert.ok(!jsonPreview.includes('frag-secret'))
+  assert.ok(!jsonPreview.includes(jwt))
+  assert.ok(!jsonPreview.includes(ghp))
 
-test('SOAPAction evaluates secrets before truncation (B-16) and isAuth omits bodyShape/body extraction (B-17)', () => {
-  const longJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldFVzZXIiLCJhZG1pbiI6dHJ1ZSwiaWF0IjoxNTE2MjM5MDIyfQ.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
-  assert.ok(longJwt.length > 128)
-  const soapRes = extractSemantic({
-    url: new URL('https://bssv.example/VoucherManager'),
-    sanitizedPath: '/VoucherManager',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    hdr: { soapaction: `"${longJwt}"` },
-    rawHeaders: {},
-    reqType: 'text/xml',
-    decodedBuf: Buffer.from('<soap:Envelope><soap:Body><ReadVoucher/></soap:Body></soap:Envelope>'),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(soapRes.actions[0].details?.soapAction, undefined)
-  assert.ok(!JSON.stringify(soapRes).includes('eyJhbGci'))
+  // Duplicate-key JSON falls back to raw text scrubbing so earlier duplicate secret keys are still redacted
+  const dupPreview = buildScrubbedBodyPreview(
+    Buffer.from('{"password":"first-dup-secret","password":"second-dup-secret","item":"ok"}'),
+    'application/json',
+  )
+  assert.ok(dupPreview)
+  assert.ok(dupPreview.includes('"item":"ok"'))
+  assert.ok(!dupPreview.includes('first-dup-secret'))
+  assert.ok(!dupPreview.includes('second-dup-secret'))
 
-  const authRes = extractSemantic({
-    url: new URL('https://app.example/login'),
-    sanitizedPath: '/login',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/x-www-form-urlencoded',
-    decodedBuf: Buffer.from('MyRawSecretPass!2026&user=alice'),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: true,
-    isLive: false,
-  })
-  assert.equal(authRes.bodyShape, undefined)
-  assert.equal(authRes.reqOmitted, 'auth-url')
-  assert.ok(!JSON.stringify(authRes).includes('MyRawSecretPass'))
-})
+  // Truncated JSON prefix scrubs sensitive values via JSON-like scanner
+  const truncJsonPreview = buildScrubbedBodyPreview(
+    Buffer.from('{"item":"keep","apiKey":"sk_live_truncated_secret_value'),
+    'application/json',
+    4096,
+    { truncated: true },
+  )
+  assert.ok(truncJsonPreview)
+  assert.ok(truncJsonPreview.includes('"item":"keep"'))
+  assert.ok(!truncJsonPreview.includes('sk_live_truncated_secret_value'))
 
-test('unified shared E1 body-shape handles formRequests batches, mutating scalar precedence, and data-service payloads on non-/jderest/ paths', () => {
-  const batchRes = extractSemantic({
-    url: new URL('https://e1.example/custom/batch'),
-    sanitizedPath: '/custom/batch',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({
-      formRequests: [
-        { formName: 'P01012_W01012B', formServiceAction: 'R' },
-        {
-          formName: 'P0411_W0411A',
-          version: 'ZJDE0001',
-          formServiceAction: 'U',
-          formActions: [{ command: 'DoAction', controlID: '12' }],
-        },
-      ],
-    })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(batchRes.actions.length, 1)
-  assert.equal(batchRes.actions[0].family, 'e1-ais')
-  assert.equal(batchRes.actions[0].op, 'ais:U')
-  assert.equal(batchRes.actions[0].details?.action, 'U')
-  assert.equal(batchRes.actions[0].details?.version, 'ZJDE0001')
-  assert.equal(batchRes.actions[0].details?.hasMutatingFormAction, true)
-  assert.deepEqual(batchRes.actions[0].details?.mutatingForms, ['P0411_W0411A'])
-  assert.ok(typeof batchRes.actions[0].details?.targetDigest === 'string')
+  // application/x-www-form-urlencoded scrubs sensitive keys and tokens while keeping business params
+  const formPreview = buildScrubbedBodyPreview(
+    Buffer.from(`apiKey=secret-api-key-123&item=invoice-42&sig=ABCDEF0123456789abcdef0123456789`),
+    'application/x-www-form-urlencoded',
+  )
+  assert.ok(formPreview)
+  assert.ok(formPreview.includes('item=invoice-42'))
+  assert.ok(formPreview.includes('apiKey=[REDACTED]'))
+  assert.ok(formPreview.includes('sig=[REDACTED]'))
+  assert.ok(!formPreview.includes('secret-api-key-123'))
 
-  const conflictRes = extractSemantic({
-    url: new URL('https://e1.example/custom/form'),
-    sanitizedPath: '/custom/form',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({
-      formName: 'P0411_W0411A',
-      formServiceAction: 'R',
-      actionRequest: { action: 'U' },
-    })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(conflictRes.actions[0].family, 'e1-ais')
-  assert.equal(conflictRes.actions[0].op, 'ais:U')
-  assert.equal(conflictRes.actions[0].details?.action, 'U')
-  assert.equal(conflictRes.actions[0].details?.conflictingActions, true)
-  assert.deepEqual(conflictRes.actions[0].details?.mutatingForms, ['P0411_W0411A'])
+  // XML scrubs sensitive tag values including namespace-prefixed tags
+  const xmlPreview = buildScrubbedBodyPreview(
+    Buffer.from('<env><wsse:Password>xml-secret-pw</wsse:Password><orderId>42</orderId></env>'),
+    'application/xml',
+  )
+  assert.ok(xmlPreview)
+  assert.ok(xmlPreview.includes('<orderId>42</orderId>'))
+  assert.ok(xmlPreview.includes('<wsse:Password>[REDACTED]</wsse:Password>'))
+  assert.ok(!xmlPreview.includes('xml-secret-pw'))
 
-  const dsRes = extractSemantic({
-    url: new URL('https://e1.example/custom/data'),
-    sanitizedPath: '/custom/data',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({
-      targetName: 'F0101',
-      targetType: 'table',
-      dataServiceType: 'BROWSE',
-    })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(dsRes.actions[0].family, 'e1-ais')
-  assert.equal(dsRes.actions[0].resource, 'F0101')
-  assert.equal(dsRes.actions[0].details?.targetType, 'table')
-  assert.equal(dsRes.actions[0].details?.dataServiceType, 'BROWSE')
-})
+  // Plain text scrubs inline headers, kv secrets, and PEM private keys
+  const textPreview = buildScrubbedBodyPreview(
+    Buffer.from('status=ok\nAuthorization: Basic dXNlcjpwYXNz\n-----BEGIN PRIVATE KEY-----\nMIIE_FAKE_KEY\n-----END PRIVATE KEY-----\nclient_secret=plain-secret'),
+    'text/plain',
+  )
+  assert.ok(textPreview)
+  assert.ok(textPreview.includes('status=ok'))
+  assert.ok(!textPreview.includes('dXNlcjpwYXNz'))
+  assert.ok(!textPreview.includes('MIIE_FAKE_KEY'))
+  assert.ok(!textPreview.includes('plain-secret'))
 
-test('single-pass GraphQL/SOAP fallbacks preserve dupKeys, binary reqOmitted, and bodyShape', () => {
-  const dupGql = extractSemantic({
-    url: new URL('https://app.example/api'),
-    sanitizedPath: '/api',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from('{"query":"query A { ok }","query":"mutation B { ok }"}'),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(dupGql.dupKeys, true)
-  assert.equal(dupGql.graphqlOp, 'mixed')
-  assert.equal(dupGql.actions[0].family, 'graphql')
-  assert.equal(dupGql.actions[0].op, 'graphql:mixed')
-  assert.ok(dupGql.completeness.reasons?.includes('dupKeys'))
-  assert.equal(dupGql.bodyShape?.query, 'string')
+  // Respects maxBytes bound
+  const bounded = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ text: 'a'.repeat(5000) })),
+    'application/json',
+    512,
+  )
+  assert.ok(bounded)
+  assert.ok(Buffer.byteLength(bounded, 'utf8') <= 512)
 
-  const binSoap = extractSemantic({
-    url: new URL('https://bssv.example/VoucherManager'),
-    sanitizedPath: '/VoucherManager',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    hdr: { soapaction: '"SubmitOrder"' },
-    rawHeaders: {},
-    reqType: 'application/octet-stream',
-    decodedBuf: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(binSoap.reqOmitted, 'binary')
-  assert.equal(binSoap.bodyShape, undefined)
-  assert.equal(binSoap.actions[0].family, 'soap')
-  assert.equal(binSoap.actions[0].details?.soapAction, 'SubmitOrder')
-  assert.equal(binSoap.actions[0].details?.bodyRootQName, undefined)
-})
-
-test('R6-5: browser GraphQL audit uses shared in-place scanner (linear on unterminated quotes, fail-closed on malformed docs)', () => {
-  const t0 = performance.now()
-  const unterminated = extractSemantic({
-    url: new URL('https://app.example/graphql'),
-    sanitizedPath: '/graphql',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({ query: 'query Q { a(x: "' + '\\"'.repeat(20_000) })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.ok(performance.now() - t0 < 200, 'browser GraphQL scanner must stay linear on unterminated escaped quotes')
-  assert.equal(unterminated.graphqlOp, 'mixed')
-
-  const malformed = extractSemantic({
-    url: new URL('https://app.example/graphql'),
-    sanitizedPath: '/graphql',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify({ query: 'query Q { id' })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(malformed.graphqlOp, 'mixed')
-  assert.equal(malformed.actions[0].op, 'graphql:mixed')
-
-  // R7-8 / Neon-2: non-JSON, empty-array, scalar, malformed JSON, and percent-encoded /graphql POSTs must emit a graphql:mixed action (never actions: [])
-  for (const [label, path, reqType, raw] of [
-    ['raw application/graphql', '/graphql', 'application/graphql', 'mutation { deleteAllUsers }'],
-    ['percent-encoded /%67raphql', '/%67raphql', 'application/graphql', 'mutation { deleteAllUsers }'],
-    ['empty JSON array', '/graphql', 'application/json', '[]'],
-    ['JSON scalar', '/graphql', 'application/json', '123'],
-    ['malformed JSON', '/graphql', 'application/json', '{"query":'],
-  ] as const) {
-    const res = extractSemantic({
-      url: new URL(`https://app.example${path}`),
-      sanitizedPath: path,
-      method: 'POST',
-      effectiveMethod: 'POST',
-      kind: 'http',
-      rawHeaders: {},
-      reqType,
-      decodedBuf: Buffer.from(raw),
-      bodyComplete: true,
-      transport: 'complete',
-      isWrite: true,
-      isAuth: false,
-      isLive: false,
-    })
-    assert.equal(res.graphqlOp, 'mixed', label)
-    assert.equal(res.actions.length, 1, label)
-    assert.equal(res.actions[0].family, 'graphql', label)
-    assert.equal(res.actions[0].op, 'graphql:mixed', label)
-    assert.equal(res.actions[0].coverage, 'unknown', label)
-  }
-
-  // R8-8: DELETE /graphql must remain rest:DELETE (never preempted by graphql:mixed)
-  const delGql = extractSemantic({
-    url: new URL('https://app.example/graphql'),
-    sanitizedPath: '/graphql',
-    method: 'DELETE',
-    effectiveMethod: 'DELETE',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: undefined,
-    decodedBuf: Buffer.alloc(0),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(delGql.graphqlOp, undefined)
-  assert.equal(delGql.actions[0].family, 'rest')
-  assert.equal(delGql.actions[0].op, 'rest:DELETE')
-
-  // R8-1: complete JSON object labeled application/octet-stream still parses persistedQuery
-  const octetGql = extractSemantic({
-    url: new URL('https://app.example/custom'),
-    sanitizedPath: '/custom',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: {},
-    reqType: 'application/octet-stream',
-    decodedBuf: Buffer.from(JSON.stringify({ extensions: { persistedQuery: { version: 1, sha256Hash: 'abc' } } })),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(octetGql.graphqlOp, 'persisted')
-  assert.equal(octetGql.actions[0].op, 'graphql:persisted')
+  // Binary, multipart, invalid UTF-8, empty, whitespace, and non-positive maxBytes return undefined
+  assert.equal(buildScrubbedBodyPreview(undefined, 'application/json'), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.alloc(0), 'application/json'), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.from('   \n\t '), 'text/plain'), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.from('{"a":1}'), 'application/json', 0), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.from('--b\r\nhello'), 'multipart/form-data'), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.from('raw'), 'application/octet-stream'), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]), 'text/plain'), undefined)
+  assert.equal(buildScrubbedBodyPreview(Buffer.from([0xff, 0xfe, 0xfd]), 'text/plain'), undefined)
 })

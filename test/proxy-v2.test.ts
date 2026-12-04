@@ -392,3 +392,40 @@ test('A2-19: slow request whose headers arrive after streamTimeoutMs reports fin
   assert.equal(late.incomplete, undefined)
   assert.ok((late.resBytes ?? 0) > 0)
 })
+
+test('proxy V2 entries emit pure HTTP rest descriptors without graphqlOp, soapaction hdr, policy-profile reqOmitted, or bodyPreview', async t => {
+  const { sendReq, log } = await setupHarness(t)
+
+  await sendReq('POST', '/graphql', { 'content-type': 'application/json' }, JSON.stringify({ query: 'mutation M { ok }', variables: { id: 7 } }))
+  await sendReq('POST', '/soap', { 'content-type': 'text/xml', soapaction: '"ApproveVoucher"' }, '<soap:Envelope><soap:Body><ApproveVoucher/></soap:Body></soap:Envelope>')
+  await sendReq('POST', '/bin', { 'content-type': 'application/octet-stream' }, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+
+  const entries = log.filter((e): e is V2Entry => !e.rec)
+  assert.equal(entries.length, 3)
+
+  const [gql, soap, bin] = entries
+  assert.deepEqual(gql.actions, [{ family: 'rest', op: 'rest:POST', resource: '/graphql', coverage: 'complete' }])
+  assert.deepEqual(gql.bodyShape, { query: 'string', 'variables.id': 'number' })
+  assert.equal(gql.reqOmitted, undefined)
+  assert.equal('graphqlOp' in gql, false)
+  assert.equal('bodyPreview' in gql, false)
+
+  assert.deepEqual(soap.actions, [{ family: 'rest', op: 'rest:POST', resource: '/soap', coverage: 'complete' }])
+  assert.equal(soap.hdr, undefined)
+  assert.equal(soap.reqOmitted, undefined)
+  assert.equal('bodyPreview' in soap, false)
+
+  assert.deepEqual(bin.actions, [{ family: 'rest', op: 'rest:POST', resource: '/bin', coverage: 'partial' }])
+  assert.equal(bin.reqOmitted, 'binary')
+  assert.equal(bin.bodyShape, undefined)
+  assert.equal('bodyPreview' in bin, false)
+
+  // Budget exhaustion sets reqOmitted: 'budget'
+  const tinyBudget = new ByteBudget(4)
+  const h2 = await setupHarness(t, { byteBudget: tinyBudget })
+  await h2.sendReq('POST', '/over-budget', { 'content-type': 'application/json' }, JSON.stringify({ big: 'payload-over-budget' }))
+  const budgetEntry = h2.log.find((e): e is V2Entry => !e.rec && e.path === '/over-budget')
+  assert.ok(budgetEntry)
+  assert.equal(budgetEntry.reqOmitted, 'budget')
+  assert.equal('bodyPreview' in budgetEntry, false)
+})

@@ -19,11 +19,9 @@ import {
   type SharedSafeRequestProjection,
 } from './extract.ts'
 import {
-  REDACTED,
   REDACT_V,
   SecretVault,
   isAuthUrl,
-  isSensitiveValue,
   sanitizeUrl,
   scrubDeep,
   scrubText,
@@ -257,15 +255,7 @@ const extractAuthorityHost = (authority: string): string => {
 
 function classifyMethod(method: string | undefined, headers: Record<string, string | string[] | undefined>) {
   const sem = parseSemanticMethods(method, headers)
-  let hdr = sem.hdr
-  if (headers['soapaction'] !== undefined) {
-    const raw = headers['soapaction']
-    const joined = Array.isArray(raw) ? raw.join(',') : raw
-    const scrubbed = scrubText(joined).text
-    const safeHdr = scrubbed === joined && isSensitiveValue(joined.trim()) ? REDACTED : scrubbed
-    hdr = { ...hdr, soapaction: truncateUtf8HeadTail(safeHdr, 256) }
-  }
-  return { ...sem, hdr, hasOverride: sem.hdr !== undefined }
+  return { ...sem, hasOverride: sem.hdr !== undefined }
 }
 
 function sanitizeDest(headers: Record<string, string | string[] | undefined>): string | undefined {
@@ -621,7 +611,6 @@ export function startProxy(
       completeness: extracted.completeness,
       actions: extracted.actions,
       ...(extracted.bodyShape && { bodyShape: extracted.bodyShape }),
-      ...(extracted.graphqlOp && { graphqlOp: extracted.graphqlOp }),
       ...(extracted.dupKeys && { dupKeys: true as const }),
       ...(extracted.reqTrunc && { reqTrunc: true as const }),
       ...(extracted.reqOmitted && { reqOmitted: extracted.reqOmitted }),
@@ -663,7 +652,7 @@ export function startProxy(
       activeInFlight.delete(seq)
       const { budgetHit, ...teeSnap } = tee.takeAndRelease()
       const safe = buildProjection(ctx, { kind: 'http', effectiveHeaders: outboundSnap?.headers, ...teeSnap, hasBody: tee.totalBytes > 0 })
-      if (budgetHit && safe.isWrite && (!safe.reqOmitted || safe.reqOmitted === 'policy-profile')) safe.reqOmitted = 'budget'
+      if (budgetHit && safe.isWrite && !safe.reqOmitted) safe.reqOmitted = 'budget'
       const scrubbedErr = scrubErr(errorMsg)
       emittedN = appendV2Entry({
         ...safe,
