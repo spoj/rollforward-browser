@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { CdpSessionTap, WsFrameParser, type CdpEntry } from '../src/cdp-tap.ts'
+import { CdpSessionTap, WsFrameParser, sanitizeNavUrl, type CdpEntry } from '../src/cdp-tap.ts'
 import { SecretVault } from '../src/redact.ts'
 
 function encodeWsFrame(payload: Buffer, opts: { fin?: boolean; opcode?: number; mask?: boolean; rsv?: number } = {}): Buffer {
@@ -287,4 +287,18 @@ test('CDP tap preserves real Chromium methods, caps custom schemes, and excludes
   assert.equal(summary.methodCounts['Page.screencastFrameAck'], 50)
   assert.equal(summary.methodCounts['Input.dispatchMouseEvent'], 50)
   assert.equal(summary.droppedCdp, 0)
+})
+
+test('CdpSessionTap respects record:false (cdp:false) while still feeding SecretVault, and sanitizeNavUrl redacts data: payloads', () => {
+  const vault = new SecretVault()
+  const tap = new CdpSessionTap({ vault, isLive: () => true, record: false })
+  const conn = tap.attachConnection({ live: true, driveVault: true })
+  conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 1, method: 'Page.navigate', params: { url: 'https://portal.test/home' } }))))
+  conn.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 2, method: 'Input.insertText', params: { text: 'DriveVaultSecret998877' } }))))
+  conn.close()
+  const sealed = tap.seal()
+  assert.equal(sealed.cdpCursor, 0)
+  assert.equal(tap.getPage(0).entries.length, 0)
+  assert.equal(vault.scrub('val=DriveVaultSecret998877').text, 'val=[REDACTED:vault]')
+  assert.equal(sanitizeNavUrl('data:text/html,<!--TopSecretHtmlComment-->', vault), 'data:[REDACTED]')
 })

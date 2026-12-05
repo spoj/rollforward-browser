@@ -262,7 +262,7 @@ function scrubCdpSessionId(raw: unknown): string | undefined {
   return `sid:${sha256Hex(raw).slice(0, 16)}`
 }
 
-function sanitizeNavUrl(rawUrl: unknown, vault?: SecretVault): string {
+export function sanitizeNavUrl(rawUrl: unknown, vault?: SecretVault): string {
   if (typeof rawUrl !== 'string' || !rawUrl) return ''
   const stripped = rawUrl.trim().replace(/[\u0000-\u001f]+/g, '')
   const parsed = URL.parse(stripped)
@@ -291,6 +291,7 @@ export type CdpTapOptions = {
   vault?: SecretVault
   isLive: () => boolean
   maxEntries?: number
+  record?: boolean
   onFileUpload?: () => void
 }
 
@@ -304,10 +305,12 @@ export class CdpSessionTap {
   private sealed = false
   private opts: CdpTapOptions
   private maxEntries: number
+  private record: boolean
 
   constructor(opts: CdpTapOptions) {
     this.opts = opts
     this.maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES
+    this.record = opts.record !== false
   }
 
   get currentCursor(): number {
@@ -326,7 +329,7 @@ export class CdpSessionTap {
   }
 
   private appendRecord(rec: Omit<CdpEntry, 'n'>): CdpEntry | null {
-    if (this.sealed) return null
+    if (this.sealed || !this.record) return null
     if (this.entries.length >= this.maxEntries) {
       this.droppedCdp++
       return null
@@ -350,6 +353,7 @@ export class CdpSessionTap {
     try {
       parsed = JSON.parse(rawText)
     } catch {
+      if (!this.record) return
       this.methodCounts.set('_unparsed', (this.methodCounts.get('_unparsed') ?? 0) + 1)
       this.appendRecord({
         t: new Date().toISOString(),
@@ -362,7 +366,7 @@ export class CdpSessionTap {
       return
     }
     if (!parsed || typeof parsed !== 'object' || typeof parsed.method !== 'string') {
-      this.methodCounts.set('_unparsed', (this.methodCounts.get('_unparsed') ?? 0) + 1)
+      if (this.record) this.methodCounts.set('_unparsed', (this.methodCounts.get('_unparsed') ?? 0) + 1)
       return
     }
 
@@ -370,6 +374,16 @@ export class CdpSessionTap {
     const cdpSession = scrubCdpSessionId(typeof parsed.sessionId === 'string' ? parsed.sessionId : cdpSessionFallback)
     const params: Record<string, unknown> = parsed.params && typeof parsed.params === 'object' ? parsed.params : {}
     onParsed?.(rawMethod, params)
+
+    if (!this.record) {
+      if (rawMethod === 'Target.sendMessageToTarget' && typeof params.message === 'string' && depth < 2) {
+        const innerSession = typeof params.sessionId === 'string' ? params.sessionId : cdpSession
+        this.handleCommand(conn, params.message, innerSession, depth + 1, forceLive, onParsed)
+      } else if (rawMethod === 'DOM.setFileInputFiles') {
+        this.opts.onFileUpload?.()
+      }
+      return
+    }
 
     const safeMethod = sanitizeCdpMethod(rawMethod)
     this.countMethod(rawMethod, safeMethod)
@@ -449,6 +463,7 @@ export class CdpSessionTap {
       msg => {
         if (this.sealed || connFailed) return
         if (msg.truncated) {
+          if (!this.record) return
           const headText = msg.head.toString('utf8')
           const rawInner = /"method"\s*:\s*"([^"]{1,64})"/.exec(headText)?.[1]
           let innerMethod: string | undefined
@@ -501,6 +516,8 @@ export class CdpSessionTap {
 
   seal(): { cdpCursor: number; droppedCdp: number } {
     if (this.sealed) return { cdpCursor: this.cursor, droppedCdp: this.droppedCdp }
+    this.sealed = true
+    if (!this.record) return { cdpCursor: 0, droppedCdp: 0 }
     const summary: CdpTapSummary = {
       n: ++this.cursor,
       rec: '_tap.summary',
@@ -510,7 +527,6 @@ export class CdpSessionTap {
       droppedCdp: this.droppedCdp,
     }
     this.entries.push(scrubDeep(summary, this.opts.vault, { skipTopLevelKeys: true }))
-    this.sealed = true
     return { cdpCursor: this.cursor, droppedCdp: this.droppedCdp }
   }
 

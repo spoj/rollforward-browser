@@ -6,6 +6,7 @@ import {
   decodePathSegmentsStrict,
   decompressPrefix,
   extractSemantic,
+  isBinaryContentType,
   isStructuredBody,
   normalizeContentType,
 } from '../src/extract.ts'
@@ -429,9 +430,39 @@ test('sync decompressPrefix decodes gzip/deflate/br within 64 KiB and omits over
 
   // normalizeContentType delegates to hardened shared implementation (B-18)
   assert.equal(normalizeContentType('application/json; charset=utf-8'), 'application/json')
-  assert.equal(normalizeContentType('x-custom/secret-subtype'), 'application/octet-stream')
+  assert.equal(normalizeContentType('x-custom/secret-subtype'), 'application/x-unknown')
   assert.equal(normalizeContentType('application/sk-proj1234567890abcdefghijklmnop'), 'application/<redacted>')
   assert.equal(normalizeContentType('application/ghp_1234567890abcdefghij123456'), 'application/<redacted>')
+  assert.equal(isBinaryContentType('image/svg+xml'), false)
+  assert.equal(isBinaryContentType('application/x-unknown'), false)
+  assert.equal(isStructuredBody(Buffer.from('<svg/>'), 'image/svg+xml'), true)
+
+  // Decompression overflow retains a bounded decoded prefix for gzip/deflate/br
+  const bigJson = Buffer.from(JSON.stringify({ description: 'quarterly report '.repeat(4600) }))
+  for (const [enc, comp] of [['gzip', zlib.gzipSync(bigJson)], ['deflate', zlib.deflateSync(bigJson)], ['br', zlib.brotliCompressSync(bigJson)]] as const) {
+    const ov = decompressPrefix(comp, enc, true)
+    assert.equal(ov.ok, true, enc)
+    assert.equal(ov.decode, 'truncated', enc)
+    assert.equal(ov.reason, 'encoded-prefix-limit', enc)
+    assert.ok(ov.buf.length > 0 && ov.buf.length <= 65536, `${enc} retained bounded prefix (${ov.buf.length})`)
+    const sem = extractSemantic({
+      url: new URL('https://ex.test/upload'),
+      sanitizedPath: '/upload',
+      method: 'POST',
+      effectiveMethod: 'POST',
+      kind: 'http',
+      rawHeaders: { 'content-type': 'application/octet-stream' },
+      reqType: 'application/octet-stream',
+      decodedBuf: ov.buf,
+      decodeResult: ov,
+      bodyComplete: true,
+      transport: 'complete',
+      isWrite: true,
+      isAuth: false,
+      isLive: false,
+    })
+    assert.ok(sem.completeness.reasons?.includes('json-like-prefix'), `${enc} JSON-as-octet-stream detected`)
+  }
 })
 
 test('buildScrubbedBodyPreview scrubs secrets across JSON, dup-key JSON, form, XML, and plain text while returning undefined for binary/empty', () => {
@@ -581,7 +612,64 @@ test('preview redaction closes embedded JSON/form/HTML leaks, runs linearly on 6
   const out = buildScrubbedBodyPreview(Buffer.from(nasty), 'text/plain')
   assert.ok(out && performance.now() - t0 < 200, `linear URL scrub took ${(performance.now() - t0).toFixed(1)}ms`)
 
-  // Ambiguous path preserves rawDupKeys and decodeError (S1-10)
+  // Ambiguous path preserves rawDupKeys and decodeError (S1-10) and inspects decoded JSON for dupKeys (R2-S1-02)
+  const ambDup = extractSemantic({
+    url: new URL('https://ex.test/a/%252f/b'),
+    sanitizedPath: '/a/%252f/b',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/json' },
+    reqType: 'application/json',
+    decodedBuf: Buffer.from('{"count":1,"count":2}'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(ambDup.dupKeys, true)
+  assert.ok(ambDup.completeness.reasons?.includes('ambiguous-path-encoding'))
+
+  // Round 2 preview hardening: form feed termination, Turkish İ index safety, HTML char refs, double-JSON, XML attrs, multi-word/multiline KV, oversized XML tail
+  const ffHtml = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ h: 'İstanbul İli <input\ftype="&#x70;assword"\fvalue="EntityPw99">' })),
+    'application/json',
+  )
+  assert.ok(ffHtml)
+  assert.equal(ffHtml!.includes('EntityPw99'), false)
+
+  const dblJson = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ note: JSON.stringify(JSON.stringify({ password: 'DoubleJsonPw77', ok: 1 })) })),
+    'application/json',
+  )
+  assert.ok(dblJson)
+  assert.equal(dblJson!.includes('DoubleJsonPw77'), false)
+
+  const xmlAttrs = buildScrubbedBodyPreview(
+    Buffer.from('<env><Password value="SelfClosePw1"/><wsse:Password attr="OpenAttrPw2">BodyPw3</wsse:Password></env>'),
+    'text/xml',
+  )
+  assert.ok(xmlAttrs)
+  assert.equal(xmlAttrs!.includes('SelfClosePw1'), false)
+  assert.equal(xmlAttrs!.includes('OpenAttrPw2'), false)
+  assert.equal(xmlAttrs!.includes('BodyPw3'), false)
+
+  const multiWord = buildScrubbedBodyPreview(
+    Buffer.from('password=demo peach pie\nstatus=ok\nsecret:\n  indented secret line'),
+    'text/plain',
+  )
+  assert.ok(multiWord && multiWord.includes('status=ok'))
+  assert.equal(multiWord!.includes('peach'), false)
+  assert.equal(multiWord!.includes('indented secret'), false)
+
+  const bigXmlTail = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ note: `<Password>${'x'.repeat(70_000)}TailSecretEnd99</Password>` })),
+    'application/json',
+  )
+  assert.ok(bigXmlTail)
+  assert.equal(bigXmlTail!.includes('TailSecretEnd99'), false)
+
   const amb = extractSemantic({
     url: new URL('https://ex.test/a/%252f/b'),
     sanitizedPath: '/a/%252f/b',

@@ -5,7 +5,7 @@ import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
 import { chromium, type Browser, type Page } from 'playwright-core'
-import { CdpSessionTap, type CdpEntry } from './cdp-tap.ts'
+import { CdpSessionTap, sanitizeNavUrl, type CdpEntry } from './cdp-tap.ts'
 import { page } from './page.ts'
 import {
   ByteBudget,
@@ -195,6 +195,7 @@ export class BrowserSession {
     this.cdpTap = new CdpSessionTap({
       vault: this.vault,
       isLive: () => this.isLiveOrCooldown(),
+      record: this.auditV2.cdp !== false,
       onFileUpload: () => this.scheduleShot(undefined, 'file-upload'),
     })
   }
@@ -304,7 +305,8 @@ export class BrowserSession {
       Math.max(0, httpTail.length - httpWindow.length) +
       Math.max(0, cdpTail.length - cdpWindow.length) +
       Math.max(0, raw.length - events.length) +
-      this.cdpTap.dropped
+      this.cdpTap.dropped +
+      (this.proxy?.controller.getDroppedCount() ?? 0)
 
     return {
       live: this.drivers > 0,
@@ -487,7 +489,7 @@ export class BrowserSession {
       this.lastShotAt = Date.now()
       if (this.lastJpeg?.equals(jpeg)) return
       this.lastJpeg = jpeg
-      const sanUrl = scrubDeep(sanitizeUrl(urlBefore).url, this.vault)
+      const sanUrl = scrubDeep(sanitizeNavUrl(urlBefore, this.vault), this.vault)
       this.shots.push({
         seq: ++this.shotSeq,
         at: new Date().toISOString(),

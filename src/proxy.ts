@@ -194,6 +194,7 @@ export type ProxyController = {
     entries: LogRecord[]
   }
   getCurrentCursor: () => number
+  getDroppedCount: () => number
   clear: () => void
 }
 
@@ -994,6 +995,7 @@ export function startProxy(
     getLogPage: (after: number, limit = 500) =>
       page(log, e => e.n, cursorCounter, after, Math.min(500, Math.max(1, limit)), MAX_PAGE_BYTES, droppedGets),
     getCurrentCursor: () => cursorCounter,
+    getDroppedCount: () => droppedGets + refusedFullCount,
     clear: () => {
       log.length = 0
       logBytes = 0

@@ -58,6 +58,30 @@ const SYNC_CODECS: Record<string, (buf: Buffer, opts: zlib.ZlibOptions | zlib.Br
   },
 )
 
+function extractPartialDecompressedPrefix(
+  fn: (buf: Buffer, opts?: any) => Buffer,
+  flush: number,
+  rawBuf: Buffer,
+  maxBytes: number,
+): Buffer {
+  let lo = 0
+  let hi = rawBuf.length
+  let best = Buffer.alloc(0)
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    try {
+      const out = fn(rawBuf.subarray(0, mid), { maxOutputLength: maxBytes, finishFlush: flush })
+      if (out.length > best.length) best = out
+      if (out.length >= 4096) break
+      lo = mid + 1
+    } catch (err: any) {
+      if (err?.code === 'ERR_BUFFER_TOO_LARGE') hi = mid - 1
+      else lo = mid + 1
+    }
+  }
+  return best
+}
+
 export function decompressPrefix(
   rawBuf: Buffer,
   contentEncoding: string | undefined,
@@ -98,9 +122,10 @@ export function decompressPrefix(
     }
   } catch (err: any) {
     if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+      const partial = extractPartialDecompressedPrefix(fn, flush, rawBuf, maxBytes)
       return {
         ok: true,
-        buf: Buffer.alloc(0),
+        buf: partial,
         decodeComplete: false,
         decode: 'truncated',
         truncated: true,
@@ -163,6 +188,9 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const decodeComplete = omitBody ? true : (decodeRes ? decodeRes.decodeComplete : input.bodyComplete)
 
     if (decodeRes?.reason && !reasons.includes(decodeRes.reason)) reasons.push(decodeRes.reason)
+    if (!omitBody && decodeRes?.reason === 'encoded-prefix-limit' && rawBuf.length === 0 && !reasons.includes('encoded-prefix-uninspected')) {
+      reasons.push('encoded-prefix-uninspected')
+    }
     if (input.isAuth && !reasons.includes('auth-url')) reasons.push('auth-url')
     if (input.isLive && !reasons.includes('live')) reasons.push('live')
 
