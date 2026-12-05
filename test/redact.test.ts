@@ -9,8 +9,10 @@ import {
   parseJsonSafe,
   sanitizeUrl,
   scrubDeep,
+  scrubText,
   truncateUtf8HeadTail,
 } from '../src/redact.ts'
+import { redactAuditTarget } from '../src/shared/redact.ts'
 
 test('sensitive key classification preserves ordinary business fields and catches credentials + compound suffixes', () => {
   for (const k of ['AuthorizationNumber', 'PrimaryKey', 'TrainingSession', 'PassFail', 'PostalCode', 'Secretary', 'CreditLimit', 'AccountNumber', 'OrderCode', 'InvoiceKey']) {
@@ -308,4 +310,17 @@ test('SecretVault touching an older LRU token in a full vault triggers 0 recompi
     assert.equal(vault.scrub(`ev=${mk(evicted)}`).text, `ev=${mk(evicted)}`)
   }
   assert.equal(vault.scrub(`t7=${mk(7)}`).text, 't7=[REDACTED:vault]')
+})
+
+test('shared redactor catches JSESSIONID, __REQUESTDIGEST, matrix jsessionid, delimiter-prefixed JWTs, u!, and Bearer ~', () => {
+  assert.equal(isSensitiveKey('JSESSIONID'), true)
+  assert.equal(isSensitiveKey('__REQUESTDIGEST'), true)
+  assert.equal(sanitizeUrl('https://portal.test/app/login;jsessionid=SESS1234').path, '/app/login;jsessionid=[REDACTED]')
+  assert.equal(redactAuditTarget('/app/login%3Bjsessionid%3DSESS1234'), '/app/login;jsessionid=[REDACTED]')
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
+  assert.equal(sanitizeUrl(`https://portal.test/doc-${jwt}`).url.includes('dozjgNry'), false)
+  assert.equal(sanitizeUrl(`https://portal.test/doc_${jwt}`).url.includes('dozjgNry'), false)
+  const shareTok = 'u!' + Buffer.from('https://share.test/doc?sig=AbCdEfGhIjKlMnOpQrStUvWxYz').toString('base64url')
+  assert.equal(redactAuditTarget(`/api/open?share=${shareTok}`).includes(shareTok), false)
+  assert.equal(scrubText('Authorization: Bearer abc~syntheticExample').text.includes('syntheticExample'), false)
 })

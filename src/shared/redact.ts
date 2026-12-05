@@ -19,7 +19,7 @@ const UNAMBIGUOUS_TOKENS = new Set([
   'saml', 'xsrf', 'csrf', 'otp', 'mfa', 'totp', 'cvv', 'cvc', 'ssn', 'iban',
   'oauth',
   'apikey', 'apisecret', 'apitoken', 'accesstoken', 'refreshtoken', 'idtoken',
-  'clientsecret', 'sessionid', 'authtoken', 'authkey', 'tempauth', 'accesskey',
+  'clientsecret', 'sessionid', 'jsessionid', 'requestdigest', 'authtoken', 'authkey', 'tempauth', 'accesskey',
   'secretkey', 'privatekey', 'signingkey',
 ])
 const SENSITIVE_CONTAINERS = new Set(['credentials', 'cookies', 'tokens', 'secrets'])
@@ -32,7 +32,9 @@ const BASE64_HEX_RE = /^[A-Za-z0-9+/=_-]+$/
 
 export const SECRET_PATTERNS: RegExp[] = [
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/=._-]{8,}/gi,
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /\bBasic\s+[A-Za-z0-9+/=._-]{4,}/gi,
+  /(?<![A-Za-z0-9])u![A-Za-z0-9+/=_-]{12,}/g,
   /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}\b/g,
   /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}\b/g,
@@ -44,6 +46,62 @@ export const SECRET_PATTERNS: RegExp[] = [
 export const SINGLE_SECRET_PATTERNS: RegExp[] = SECRET_PATTERNS.map(
   re => new RegExp(re.source, re.flags.replace('g', '')),
 )
+
+const isJwtChar = (c: number) =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 45
+const isWordChar = (c: number) =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95
+
+// Single-pass O(N) JWT scanner covering delimiter-prefixed boundaries (e.g. foo-eyJ..., foo_eyJ...) without regex backtracking.
+function scanJwtsLinear(s: string, replace: boolean): { found: boolean; text: string } {
+  if (!s.includes('.eyJ')) return { found: false, text: s }
+  const len = s.length
+  let searchPos = 0
+  let minBack = 0
+  let copyFrom = 0
+  let parts: string[] | undefined
+  while (searchPos < len) {
+    const dot1 = s.indexOf('.eyJ', searchPos)
+    if (dot1 < 0) break
+    let seg1ScanStart = dot1
+    while (seg1ScanStart > minBack && isJwtChar(s.charCodeAt(seg1ScanStart - 1))) seg1ScanStart--
+    let jwtStart = -1
+    if (dot1 - seg1ScanStart >= 11) {
+      let p = seg1ScanStart
+      while (p <= dot1 - 11) {
+        const idx = s.indexOf('eyJ', p)
+        if (idx < 0 || idx > dot1 - 11) break
+        if (idx === 0 || !isAsciiAlnum(s.charCodeAt(idx - 1))) {
+          jwtStart = idx
+          break
+        }
+        p = idx + 1
+      }
+    }
+    if (jwtStart >= 0) {
+      let dot2 = dot1 + 4
+      while (dot2 < len && isJwtChar(s.charCodeAt(dot2))) dot2++
+      if (dot2 - (dot1 + 1) >= 11 && dot2 < len && s.charCodeAt(dot2) === 46) {
+        let end = dot2 + 1
+        while (end < len && isJwtChar(s.charCodeAt(end))) end++
+        if (end - (dot2 + 1) >= 8 && (end === len || !isWordChar(s.charCodeAt(end)))) {
+          if (!replace) return { found: true, text: s }
+          if (!parts) parts = []
+          parts.push(s.slice(copyFrom, jwtStart), REDACTED)
+          copyFrom = end
+          searchPos = end
+          minBack = end
+          continue
+        }
+      }
+    }
+    searchPos = dot1 + 1
+    minBack = dot1 + 1
+  }
+  if (!parts) return { found: false, text: s }
+  parts.push(s.slice(copyFrom))
+  return { found: true, text: parts.join('') }
+}
 
 export function shannonEntropy(s: string): number {
   if (!s.length) return 0
@@ -171,6 +229,7 @@ export function isSensitiveKey(key: string): boolean {
 
 export function isSensitiveValue(s: string): boolean {
   if (!s) return false
+  if (scanJwtsLinear(s, false).found) return true
   for (const re of SINGLE_SECRET_PATTERNS) {
     if (re.test(s)) return true
   }
@@ -179,7 +238,7 @@ export function isSensitiveValue(s: string): boolean {
 
 export function scrubText(input: string): { text: string } {
   if (!input) return { text: input }
-  let text = input
+  let text = scanJwtsLinear(input, true).text
   for (const re of SECRET_PATTERNS) {
     re.lastIndex = 0
     text = text.replace(re, (m, g1) => (typeof g1 === 'string' && m.startsWith(g1) ? `${g1}${REDACTED}` : REDACTED))
@@ -459,10 +518,43 @@ const GRAPH_SHARE_TOKEN_RE = /(?:^|['"(])u![A-Za-z0-9+/=_-]{12,}/
 
 const isHighEntropyPathToken = (s: string): boolean => isHighEntropyString(s, 24, { allowHex: true })
 
+function sanitizeMatrixSegment(seg: string): string {
+  const parts = seg.split(/;|%3b/i)
+  const base = parts[0]
+  if (base) {
+    const baseDec = safeDecodeURIComponent(base)
+    if (GRAPH_SHARE_TOKEN_RE.test(baseDec) || isSensitiveValue(baseDec) || isHighEntropyPathToken(baseDec)) {
+      return REDACTED_SEG
+    }
+  }
+  const out = [base]
+  for (let i = 1; i < parts.length; i++) {
+    const rawParam = parts[i]
+    const decParam = safeDecodeURIComponent(rawParam)
+    const eq = decParam.indexOf('=')
+    if (eq < 0) {
+      out.push(isSensitiveValue(decParam) || isHighEntropyPathToken(decParam) ? REDACTED : scrubText(rawParam).text)
+      continue
+    }
+    const k = decParam.slice(0, eq)
+    const v = decParam.slice(eq + 1)
+    const keySensitive = isSensitiveValue(k) || isHighEntropyPathToken(k)
+    const valSensitive = isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(v) || isHighEntropyPathToken(v)
+    if (keySensitive || valSensitive) {
+      const safeK = keySensitive ? REDACTED : k.replace(/[;/?#]/g, '')
+      out.push(`${safeK}=${REDACTED}`)
+    } else {
+      out.push(scrubText(rawParam).text)
+    }
+  }
+  return out.join(';')
+}
+
 export function sanitizePath(pathname: string): string {
   return pathname.split('/').map(seg => {
     if (!seg || seg === REDACTED_SEG || seg === REDACTED) return seg
     const dec = safeDecodeURIComponent(seg)
+    if (dec.includes(';')) return sanitizeMatrixSegment(seg)
     if (GRAPH_SHARE_TOKEN_RE.test(dec) || isSensitiveValue(dec) || isHighEntropyPathToken(dec)) return REDACTED_SEG
     if (dec.includes('[REDACTED')) {
       const stripped = dec.replace(/\[REDACTED(?::seg)?\]/g, '').replace(/^[_-]+|[_-]+$/g, '')
