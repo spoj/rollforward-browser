@@ -692,3 +692,155 @@ test('preview redaction closes embedded JSON/form/HTML leaks, runs linearly on 6
   assert.equal(isStructuredBody(Buffer.from('id,amount\n1,100\n'), 'text/csv'), false)
   assert.equal(isStructuredBody(Buffer.from('{"a":1}'), 'text/plain'), true)
 })
+
+test('Round 3 extract hardening: codec-header 0-byte uninspected, binary {+NUL, +xml MIME preservation, truncated octet dupKeys, shape-truncated, oversized JSON leaf, form keys, HTML/XML edge cases', () => {
+  // Codec header truncated mid-header -> 0 decoded bytes must emit encoded-prefix-uninspected
+  for (const [enc, partial] of [
+    ['gzip', Buffer.from([0x1f, 0x8b, 0x08])],
+    ['deflate', Buffer.from([0x78])],
+    ['br', Buffer.from([0x1b])],
+  ] as const) {
+    const dec = decompressPrefix(partial, enc, false)
+    assert.equal(dec.buf.length, 0)
+    assert.equal(dec.decode, 'truncated')
+    const ext = extractSemantic({
+      url: new URL('https://ex.test/upload'),
+      sanitizedPath: '/upload',
+      method: 'POST',
+      effectiveMethod: 'POST',
+      kind: 'http',
+      rawHeaders: { 'content-encoding': enc, 'content-type': 'application/octet-stream' },
+      reqType: 'application/octet-stream',
+      decodedBuf: dec.buf,
+      decodeResult: dec,
+      bodyComplete: false,
+      transport: 'truncated',
+      transportReasons: ['prefix-timeout'],
+      isWrite: true,
+      isAuth: false,
+      isLive: false,
+    })
+    assert.ok(ext.completeness.reasons?.includes('encoded-prefix-uninspected'), `${enc} should emit encoded-prefix-uninspected`)
+  }
+
+  // Confirmed binary starting with '{' + NUL bytes must NOT emit json-like-prefix
+  const binWithBrace = Buffer.concat([Buffer.from('{'), Buffer.from([0x00, 0x00, 0x01, 0x02, 0x00, 0xff])])
+  const binExt = extractSemantic({
+    url: new URL('https://ex.test/bin'),
+    sanitizedPath: '/bin',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/octet-stream' },
+    reqType: 'application/octet-stream',
+    decodedBuf: binWithBrace,
+    bodyComplete: false,
+    transport: 'truncated',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.ok(binExt.completeness.reasons?.includes('binary'))
+  assert.equal(binExt.completeness.reasons?.includes('json-like-prefix'), false)
+
+  // Long vendor +xml / +json MIME subtypes preserve +xml/+json after redaction
+  assert.equal(normalizeContentType('application/vnd.openxmlformats-officedocument.theme+xml'), 'application/<redacted>+xml')
+  assert.equal(normalizeContentType('application/vnd.openxmlformats-officedocument.presentationml.presentation+xml'), 'application/<redacted>+xml')
+  assert.equal(normalizeContentType('application/vnd.very-long-custom-vendor-api-payload-format+json'), 'application/<redacted>+json')
+
+  // Truncated octet-stream JSON on ambiguous path still detects visible duplicate keys
+  const ambOctetDup = extractSemantic({
+    url: new URL('https://ex.test/a/%252f/b'),
+    sanitizedPath: '/a/%252f/b',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/octet-stream' },
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.from('{"count":1,"count":2,"unfinished":'),
+    bodyComplete: false,
+    transport: 'truncated',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(ambOctetDup.dupKeys, true)
+
+  // >64-field JSON and form bodies mark shape-truncated and extract: 'partial'
+  const manyFields: Record<string, number> = {}
+  for (let i = 0; i < 70; i++) manyFields[`f${i}`] = i
+  const bigShape = extractSemantic({
+    url: new URL('https://ex.test/many'),
+    sanitizedPath: '/many',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/json' },
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify(manyFields)),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(bigShape.completeness.extract, 'partial')
+  assert.ok(bigShape.completeness.reasons?.includes('shape-truncated'))
+
+  const manyForm = Array.from({ length: 70 }, (_, i) => `k${i}=v${i}`).join('&')
+  const bigForm = extractSemantic({
+    url: new URL('https://ex.test/form'),
+    sanitizedPath: '/form',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/x-www-form-urlencoded' },
+    reqType: 'application/x-www-form-urlencoded',
+    decodedBuf: Buffer.from(manyForm),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(bigForm.completeness.extract, 'partial')
+  assert.ok(bigForm.completeness.reasons?.includes('shape-truncated'))
+
+  // Oversized serialized JSON string leaf is redacted instead of falling back to escaped text
+  const oversizedLeaf = JSON.stringify({ password: 'OversizedLeafPw88', pad: 'a'.repeat(70_000) })
+  const prevOversized = buildScrubbedBodyPreview(Buffer.from(JSON.stringify({ payload: oversizedLeaf })), 'application/json')
+  assert.ok(prevOversized)
+  assert.equal(prevOversized!.includes('OversizedLeafPw88'), false)
+
+  // Form preview redacts credential-bearing field names
+  const formPrev = buildScrubbedBodyPreview(
+    Buffer.from(`${encodeURIComponent('/doc?token=FormKeyTok42')}=ok&normal=yes`),
+    'application/x-www-form-urlencoded',
+  )
+  assert.ok(formPrev && formPrev.includes('normal=yes'))
+  assert.equal(formPrev!.includes('FormKeyTok42'), false)
+
+  // HTML uppercase &#X, leading zeros, and NBSP inside unquoted value (embedded in JSON/text preview)
+  const htmlPrev = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ html: '<input type="&#X0070;assword" value=Nbsp\u00a0SecretPw99><input type="text" value="KeepTxt">' })),
+    'application/json',
+  )
+  assert.ok(htmlPrev && htmlPrev.includes('KeepTxt'))
+  assert.equal(htmlPrev!.includes('SecretPw99'), false)
+  assert.equal(htmlPrev!.includes('Nbsp'), false)
+
+  // XML unterminated sensitive opening tag & XML comment inside sensitive element
+  const xmlUnclosed = buildScrubbedBodyPreview(
+    Buffer.from(`<Password value="UnclosedAttrPw77" pad="${'x'.repeat(20_000)}`),
+    'text/xml',
+  )
+  assert.ok(xmlUnclosed)
+  assert.equal(xmlUnclosed!.includes('UnclosedAttrPw77'), false)
+
+  const xmlComment = buildScrubbedBodyPreview(
+    Buffer.from('<Password><!-- </Password> -->RealSecretAfterComment88</Password><ok>keep</ok>'),
+    'text/xml',
+  )
+  assert.ok(xmlComment && xmlComment.includes('<ok>keep</ok>'))
+  assert.equal(xmlComment!.includes('RealSecretAfterComment88'), false)
+})

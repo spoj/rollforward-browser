@@ -188,7 +188,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const decodeComplete = omitBody ? true : (decodeRes ? decodeRes.decodeComplete : input.bodyComplete)
 
     if (decodeRes?.reason && !reasons.includes(decodeRes.reason)) reasons.push(decodeRes.reason)
-    if (!omitBody && decodeRes?.reason === 'encoded-prefix-limit' && rawBuf.length === 0 && !reasons.includes('encoded-prefix-uninspected')) {
+    if (!omitBody && decodeRes && decodeRes.ok && decodeRes.decode === 'truncated' && rawBuf.length === 0 && !reasons.includes('encoded-prefix-uninspected')) {
       reasons.push('encoded-prefix-uninspected')
     }
     if (input.isAuth && !reasons.includes('auth-url')) reasons.push('auth-url')

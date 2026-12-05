@@ -12,7 +12,7 @@ import {
   scrubText,
   truncateUtf8HeadTail,
 } from '../src/redact.ts'
-import { redactAuditTarget } from '../src/shared/redact.ts'
+import { isLogoutPath, isLogoutUrl, redactAuditTarget, scrubFreeTextSecrets, scrubFreeTextSecretsDetailed } from '../src/shared/redact.ts'
 
 test('sensitive key classification preserves ordinary business fields and catches credentials + compound suffixes', () => {
   for (const k of ['AuthorizationNumber', 'PrimaryKey', 'TrainingSession', 'PassFail', 'PostalCode', 'Secretary', 'CreditLimit', 'AccountNumber', 'OrderCode', 'InvoiceKey']) {
@@ -348,4 +348,69 @@ test('shared redactor catches JSESSIONID, __REQUESTDIGEST, matrix jsessionid, de
   const shareTok = 'u!' + Buffer.from('https://share.test/doc?sig=AbCdEfGhIjKlMnOpQrStUvWxYz').toString('base64url')
   assert.equal(redactAuditTarget(`/api/open?share=${shareTok}`).includes(shareTok), false)
   assert.equal(scrubText('Authorization: Bearer abc~syntheticExample').text.includes('syntheticExample'), false)
+})
+
+test('Round 3 redaction hardening: linear key/JWT/URL bounds, UTF-8 Basic, e30 & long-header JWTs, prose KV/JSON/XML, dup query JSON, session IDs, and logout matcher', () => {
+  // Linear isSensitiveKey on heavy internal underscore padding
+  const tKey = performance.now()
+  assert.equal(isSensitiveKey(`a${'_'.repeat(2048)}b`), false)
+  assert.ok(performance.now() - tKey < 50)
+
+  // Linear JWT scan on many uppercase dotted fields + non-JOSE 3-part base64url preserved
+  const dotted = Array.from({ length: 64 }, (_, i) => `FIELD_${i}.SUB_${i}.VAL_${i}`).join(' ')
+  const tJwt = performance.now()
+  assert.equal(scrubText(dotted).text, dotted)
+  assert.ok(performance.now() - tJwt < 50)
+  const nonJose = `${Buffer.from('{"page":1}').toString('base64url')}.${Buffer.from('{"row":2}').toString('base64url')}.thumbnail`
+  assert.equal(scrubText(nonJose).text, nonJose)
+
+  // Empty claims (e30) and >1024B protected header JWTs are scrubbed
+  const joseHdr = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+  const emptyClaimsJwt = `${joseHdr}.e30.SigPartEmpty12345`
+  assert.equal(scrubText(emptyClaimsJwt).text, '[REDACTED]')
+  const longHdr = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'k1', x5c: ['A'.repeat(1200)] })).toString('base64url')
+  const longHdrJwt = `${longHdr}.eyJzdWIiOiJ1MSJ9.SigPartLongHdr12345`
+  assert.equal(scrubText(longHdrJwt).text, '[REDACTED]')
+  assert.equal(redactAuditTarget(`/p/${longHdrJwt}`).includes('SigPartLongHdr'), false)
+
+  // UTF-8 Basic auth credentials are scrubbed while "Basic plan" stays intact
+  const utf8Basic = Buffer.from('josé:sëcrêt', 'utf8').toString('base64')
+  assert.equal(scrubText(`Basic ${utf8Basic}`).text, '[REDACTED]')
+  assert.equal(scrubText('Basic plan').text, 'Basic plan')
+
+  // Non-sensitive label before sensitive assignment + indented continuation + structured JSON/XML in prose
+  const prose = 'Setup: password=LabelPw1\n  continued-line\n{"secret":"JsonProsePw2"}\n<Password>XmlProsePw3</Password>'
+  const scrubbedProse = scrubFreeTextSecrets(prose)
+  for (const leak of ['LabelPw1', 'continued-line', 'JsonProsePw2', 'XmlProsePw3']) {
+    assert.equal(scrubbedProse.includes(leak), false, `leaked ${leak}`)
+  }
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. Use password=ex only after finance.').redactedUnquotedSpan, true)
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. Use password="ex" only after finance.').redactedUnquotedSpan, false)
+
+  // Nested URL recursion stays bounded in O(1) depth
+  let nested = 'https://a.test/end'
+  for (let i = 0; i < 8; i++) nested = `https://a.test/${i}?returnTo=${encodeURIComponent(nested)}`
+  const tUrl = performance.now()
+  const redNested = redactAuditTarget(nested)
+  assert.ok(performance.now() - tUrl < 50)
+  assert.ok(redNested.includes('[REDACTED]'))
+
+  // Duplicate JSON key in query value, PHPSESSID, and ASP.NET cookieless session path
+  const dupQ = encodeURIComponent('{"context":{"password":"HiddenDupPw9"},"context":{"ok":1}}')
+  assert.equal(redactAuditTarget(`/api?p=${dupQ}`).includes('HiddenDupPw9'), false)
+  assert.equal(redactAuditTarget('/app?PHPSESSID=abc123def456ghi789jkl012mn').includes('abc123def456'), false)
+  assert.equal(redactAuditTarget('/(S(lit3py55t21z5v55vlm25s55))/login.aspx'), '/[REDACTED:seg]/login.aspx')
+
+  // Short structured JSON member name redacted in bodyShape
+  const shortKeyShape = buildBodyShape({ '{"password":"MemPw"}': 1 })
+  assert.equal(JSON.stringify(shortKeyShape).includes('MemPw'), false)
+
+  // Logout URL/path matching edge cases
+  assert.equal(isLogoutUrl('https://portal.test/logout.xhtml'), true)
+  assert.equal(isLogoutUrl('https://portal.test/app#/account%2Flogout'), true)
+  assert.equal(isLogoutUrl('https://portal.test/jde/E1Menu.maf?jdeowpAction=jdeLogout'), true)
+  assert.equal(isLogoutUrl('https://portal.test/home?view=aboutLogout'), false)
+  assert.equal(isLogoutUrl('https://portal.test/home?logout=<bool>'), false)
+  assert.equal(isLogoutPath('https://portal.test/home?logout=<bool>'), false)
+  assert.equal(isLogoutPath('https://portal.test/logout.xhtml'), true)
 })

@@ -298,6 +298,7 @@ test('CdpSessionTap respects record:false (cdp:false) while still feeding Secret
   conn.close()
   const sealed = tap.seal()
   assert.equal(sealed.cdpCursor, 0)
+  assert.deepEqual(tap.getPage(7), { oldestCursor: 0, nextCursor: 0, hasMore: false, dropped: 0, entries: [] })
   assert.equal(tap.getPage(0).entries.length, 0)
   assert.equal(vault.scrub('val=DriveVaultSecret998877').text, 'val=[REDACTED:vault]')
   assert.equal(sanitizeNavUrl('data:text/html,<!--TopSecretHtmlComment-->', vault), 'data:[REDACTED]')

@@ -531,6 +531,7 @@ export class CdpSessionTap {
   }
 
   getPage(after: number, limit = 500) {
+    if (!this.record) return { oldestCursor: 0, nextCursor: 0, hasMore: false, dropped: 0, entries: [] as CdpLogRecord[] }
     return page(this.entries, e => e.n, this.cursor, after, Math.min(500, Math.max(1, limit)), MAX_PAGE_BYTES, this.droppedCdp)
   }
 

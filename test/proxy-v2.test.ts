@@ -446,3 +446,20 @@ test('exact 65,536-byte body is marked complete while 65,537 bytes is marked tru
   assert.equal(eOver.bodyComplete, false)
   assert.equal(eOver.completeness.transport, 'truncated')
 })
+
+test('proxy stamps logoutNav on raw document navigations before query templating and omits it for false/subresources', async t => {
+  const { sendReq, log } = await setupHarness(t)
+  await sendReq('GET', '/jde/E1Menu.maf?jdeowpAction=jdeLogout', { 'sec-fetch-dest': 'document' })
+  await sendReq('GET', '/home?logout=false', { 'sec-fetch-dest': 'document' })
+  await sendReq('GET', '/logout', { 'sec-fetch-dest': 'image' })
+
+  const entries = log.filter((e): e is V2Entry => !e.rec)
+  const jde = entries.find(e => e.path === '/jde/E1Menu.maf')!
+  const home = entries.find(e => e.path === '/home')!
+  const img = entries.find(e => e.path === '/logout')!
+  assert.equal(jde.logoutNav, true)
+  assert.ok(jde.url.includes('jdeowpAction=<str>'))
+  assert.equal(home.logoutNav, undefined)
+  assert.ok(home.url.includes('logout=<bool>'))
+  assert.equal(img.logoutNav, undefined)
+})

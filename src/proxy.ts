@@ -18,6 +18,7 @@ import {
   type BodyOmittedReason,
   type SharedSafeRequestProjection,
 } from './extract.ts'
+import { isLogoutUrl } from './shared/redact.ts'
 import {
   REDACT_V,
   SecretVault,
@@ -43,6 +44,7 @@ export type SafeRequestProjection = SharedSafeRequestProjection & {
   httpCursor?: number
   reqTrunc?: true
   reqOmitted?: BodyOmittedReason
+  logoutNav?: true
 }
 
 export type V2Entry = SafeRequestProjection & {
@@ -538,6 +540,7 @@ export function startProxy(
     const hdrs = extra.effectiveHeaders ?? req.headers
     const sanUrl = url ? sanitizeUrl(url) : sanitizeUrl(req.url ?? '/')
     const dest = sanitizeDest(hdrs)
+    const logoutNav = kind === 'http' && (!dest || dest === 'document') && url ? isLogoutUrl(url.href) : false
     const from = typeof hdrs.referer === 'string' && hdrs.referer ? sanitizeUrl(hdrs.referer).url : undefined
     const prefixBuf = extra.prefixBuf ?? Buffer.alloc(0)
     const transport = extra.transport ?? 'not-read'
@@ -556,6 +559,7 @@ export function startProxy(
       ...(arrival.sem.invalidOrConflictingOverride && { overrideInvalid: true as const }),
       ...(arrival.sem.attemptedDowngrade && { overrideDowngrade: true as const }),
       ...(dest && { dest }),
+      ...(logoutNav && { logoutNav: true as const }),
       ...(from && { from }),
       ...(arrival.declaredBytes !== undefined && { declaredBytes: arrival.declaredBytes }),
       cdpCursor: ctx.cdpCursorAtArrival, httpCursor: ctx.httpCursorAtArrival,
