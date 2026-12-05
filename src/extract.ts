@@ -188,7 +188,12 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
     const decodeComplete = omitBody ? true : (decodeRes ? decodeRes.decodeComplete : input.bodyComplete)
 
     if (decodeRes?.reason && !reasons.includes(decodeRes.reason)) reasons.push(decodeRes.reason)
-    if (!omitBody && decodeRes && decodeRes.ok && decodeRes.decode === 'truncated' && rawBuf.length === 0 && !reasons.includes('encoded-prefix-uninspected')) {
+    const rawEnc = typeof input.rawHeaders?.['content-encoding'] === 'string' ? input.rawHeaders['content-encoding'].trim().toLowerCase() : ''
+    const hasNonIdentityEnc = Boolean(rawEnc && rawEnc !== 'identity')
+    if (!omitBody && rawBuf.length === 0 && (
+      (decodeRes && decodeRes.ok && decodeRes.decode === 'truncated') ||
+      (hasNonIdentityEnc && input.transport === 'truncated')
+    ) && !reasons.includes('encoded-prefix-uninspected')) {
       reasons.push('encoded-prefix-uninspected')
     }
     if (input.isAuth && !reasons.includes('auth-url')) reasons.push('auth-url')

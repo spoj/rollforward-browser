@@ -462,4 +462,9 @@ test('proxy stamps logoutNav on raw document navigations before query templating
   assert.equal(home.logoutNav, undefined)
   assert.ok(home.url.includes('logout=<bool>'))
   assert.equal(img.logoutNav, undefined)
+  // Blocked host logout URL must NOT stamp logoutNav:true
+  const { sendReq: sendBlocked, log: blockedLog } = await setupHarness(t, undefined, { hosts: ['other.example'] })
+  await sendBlocked('GET', '/logout', { 'sec-fetch-dest': 'document' })
+  const blockedEntry = blockedLog.find((e): e is V2Entry => !e.rec && e.blocked !== undefined)!
+  assert.equal(blockedEntry.logoutNav, undefined)
 })

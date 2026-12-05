@@ -533,6 +533,7 @@ export function startProxy(
       transportReasons?: string[]
       hasBody?: boolean
       fallbackReason?: string
+      dispatched?: boolean
     },
   ): SafeRequestProjection => {
     const { req, url, seq, t, arrival, liveAtStart, genAtStart } = ctx
@@ -540,7 +541,9 @@ export function startProxy(
     const hdrs = extra.effectiveHeaders ?? req.headers
     const sanUrl = url ? sanitizeUrl(url) : sanitizeUrl(req.url ?? '/')
     const dest = sanitizeDest(hdrs)
-    const logoutNav = kind === 'http' && (!dest || dest === 'document') && url ? isLogoutUrl(url.href) : false
+    const navMode = typeof hdrs['sec-fetch-mode'] === 'string' ? hdrs['sec-fetch-mode'].toLowerCase() : ''
+    const isDocumentNav = dest === 'document' || (!dest && (navMode === 'navigate' || (typeof hdrs.accept === 'string' && /\btext\/html\b/i.test(hdrs.accept))))
+    const logoutNav = extra.dispatched !== false && !extra.fallbackReason && kind === 'http' && isDocumentNav && url ? isLogoutUrl(url.href) : false
     const from = typeof hdrs.referer === 'string' && hdrs.referer ? sanitizeUrl(hdrs.referer).url : undefined
     const prefixBuf = extra.prefixBuf ?? Buffer.alloc(0)
     const transport = extra.transport ?? 'not-read'
@@ -630,7 +633,7 @@ export function startProxy(
 
     const blocked = check(url)
     if (blocked) {
-      const safe = buildProjection(ctx, { kind: 'http' })
+      const safe = buildProjection(ctx, { kind: 'http', dispatched: false })
       appendV2Entry({ ...safe, status: 403, blocked, dispatch: 'not_dispatched', ms: Math.round(performance.now() - startMs) })
       res.writeHead(403, { 'content-type': 'text/plain' }).end(`rollforward-browser: ${blocked}: ${req.method} ${url?.href ?? req.url}\n`)
       return
@@ -892,7 +895,7 @@ export function startProxy(
   }
 
   const handleExpectation = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    const safe = buildProjection(captureArrival(req, false), { kind: 'http', fallbackReason: 'expectation-failed' })
+    const safe = buildProjection(captureArrival(req, false), { kind: 'http', fallbackReason: 'expectation-failed', dispatched: false })
     appendV2Entry({ ...safe, status: 417, blocked: 'expectation failed', dispatch: 'not_dispatched' })
     res.writeHead(417, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: 417 Expectation Failed\n')
   }

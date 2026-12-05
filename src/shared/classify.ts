@@ -24,7 +24,7 @@ import {
 export { sanitizeUrl, REDACT_V }
 
 export const DESC_V = 1
-export const EXTRACTOR_V = 1
+export const EXTRACTOR_V = 2
 export const MAX_PREFIX_BYTES = 65_536
 
 export const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -48,8 +48,8 @@ export type Completeness = {
 
 export type SafeRequestProjection = {
   descV: 1
-  redactV: 1
-  extractorV: 1
+  redactV: number
+  extractorV: number
   surface: 'browser' | 'api'
   target: { site: string } | { connection: string }
   seq: number
@@ -169,6 +169,10 @@ export function normalizeContentType(header: string | undefined): string | undef
   const rawEssence = header.split(';')[0].trim()
   if (!rawEssence) return undefined
   const essence = rawEssence.toLowerCase()
+  if (/^[a-z0-9!#$&^_.+-]{1,40}\/<redacted>(?:\+(?:xml|json))?$/.test(essence)) {
+    const [t] = essence.split('/')
+    return STANDARD_MIME_TYPES.has(t) ? essence : 'application/x-unknown'
+  }
   if (!SAFE_MIME_RE.test(essence)) return 'application/x-unknown'
   const slashIdx = rawEssence.indexOf('/')
   const rawSub = slashIdx >= 0 ? rawEssence.slice(slashIdx + 1) : ''
@@ -210,16 +214,11 @@ export function hasBinaryMagic(buf: Buffer): boolean {
 
 export function decodeUtf8Prefix(buf: Buffer, truncated: boolean): string | null {
   if (!buf.length) return ''
-  const dec = new TextDecoder('utf-8', { fatal: true })
-  const maxTrim = truncated ? Math.min(3, buf.length) : 0
-  for (let trim = 0; trim <= maxTrim; trim++) {
-    try {
-      return dec.decode(trim ? buf.subarray(0, buf.length - trim) : buf)
-    } catch {
-      // retry with one fewer trailing byte if truncated mid-codepoint
-    }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf, { stream: truncated })
+  } catch {
+    return null
   }
-  return null
 }
 
 export function canonicalizeTargetPath(rawPathname: string): string {
@@ -712,6 +711,10 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
 
 export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDetailed {
   const reasons: string[] = [...(input.transportReasons ?? [])]
+  const rawEnc = typeof input.rawHeaders?.['content-encoding'] === 'string' ? input.rawHeaders['content-encoding'].trim().toLowerCase() : ''
+  if (!input.isLive && input.transport === 'truncated' && (input.decodedBuf?.length ?? 0) === 0 && rawEnc && rawEnc !== 'identity' && !reasons.includes('encoded-prefix-uninspected')) {
+    reasons.push('encoded-prefix-uninspected')
+  }
   const surface: 'browser' | 'api' = input.surface ?? 'browser'
   const family: 'api' | 'rest' = surface === 'api' ? 'api' : 'rest'
 

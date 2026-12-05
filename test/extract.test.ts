@@ -843,4 +843,45 @@ test('Round 3 extract hardening: codec-header 0-byte uninspected, binary {+NUL, 
   )
   assert.ok(xmlComment && xmlComment.includes('<ok>keep</ok>'))
   assert.equal(xmlComment!.includes('RealSecretAfterComment88'), false)
+
+  // Round 4: idempotent vendor +xml/+json MIME normalization, invalid trailing UTF-8 0xff binary, and 0-byte truncated encoded body
+  const onceXml = normalizeContentType('application/vnd.openxmlformats-officedocument.theme+xml')!
+  assert.equal(onceXml, 'application/<redacted>+xml')
+  assert.equal(normalizeContentType(onceXml), 'application/<redacted>+xml')
+  assert.equal(isStructuredBody(undefined, onceXml), true)
+
+  const brace0xff = extractSemantic({
+    url: new URL('https://ex.test/bin2'),
+    sanitizedPath: '/bin2',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/octet-stream' },
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.from([0x7b, 0xff]),
+    bodyComplete: false,
+    transport: 'truncated',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(brace0xff.completeness.reasons?.includes('json-like-prefix'), false)
+
+  const zeroByteEncoded = extractSemantic({
+    url: new URL('https://ex.test/zero-enc'),
+    sanitizedPath: '/zero-enc',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-encoding': 'gzip', 'content-type': 'application/octet-stream' },
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.alloc(0),
+    bodyComplete: false,
+    transport: 'truncated',
+    transportReasons: ['prefix-timeout'],
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.ok(zeroByteEncoded.completeness.reasons?.includes('encoded-prefix-uninspected'))
 })

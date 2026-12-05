@@ -414,3 +414,56 @@ test('Round 3 redaction hardening: linear key/JWT/URL bounds, UTF-8 Basic, e30 &
   assert.equal(isLogoutPath('https://portal.test/home?logout=<bool>'), false)
   assert.equal(isLogoutPath('https://portal.test/logout.xhtml'), true)
 })
+
+test('Round 4 redaction hardening: JSON query with ?, encoded matrix %3B, query param names, nested JSON/XML prose, continuations, Basic >4KiB, mixed arrays, compound cookieless, uncertain ends', () => {
+  // 1. JSON query containing '?' still runs structured inspection
+  const qWithQuestion = encodeURIComponent(JSON.stringify({ prompt: 'Is this ok?', password: 'JsonQuestionPw99' }))
+  assert.equal(redactAuditTarget(`/api?filter=${qWithQuestion}`).includes('JsonQuestionPw99'), false)
+
+  // 2. Encoded semicolon (%3B) inside JSON matrix value does not expose trailing password
+  const matJson = encodeURIComponent('{"area":"regions;districts","password":"MatrixSemiPw99"}')
+  assert.equal(redactAuditTarget(`/items;filter=${matJson}`).includes('MatrixSemiPw99'), false)
+
+  // 3. Credential-bearing GET query parameter names (with and without value) are redacted
+  const badParamName = encodeURIComponent('/doc?token=QueryNameTok99')
+  assert.equal(redactAuditTarget(`/api?${badParamName}=1`).includes('QueryNameTok99'), false)
+  assert.equal(redactAuditTarget(`/api?${badParamName}`).includes('QueryNameTok99'), false)
+
+  // 4. Nested serialized JSON inside JSON prose + XML key/value attributes + wrapped structured member names
+  const nestedJsonProse = JSON.stringify({ body: JSON.stringify({ password: 'NestedJsonPw99' }) })
+  assert.equal(scrubFreeTextSecrets(nestedJsonProse).includes('NestedJsonPw99'), false)
+  assert.equal(scrubFreeTextSecrets('<setting key="password" value="XmlAttrPw99"/>').includes('XmlAttrPw99'), false)
+  const wrappedKeyShape = buildBodyShape({ '{"a":"{\\"password\\":\\"WrapPw99\\"}"}': 1 })
+  assert.equal(JSON.stringify(wrappedKeyShape).includes('WrapPw99'), false)
+
+  // 5. Already-redacted header continuation + punctuation-leading password
+  const hdrCont = scrubFreeTextSecrets('Authorization: Bearer tok123\n  indented-secret-part\nstatus=ok')
+  assert.equal(hdrCont.includes('indented-secret-part'), false)
+  assert.ok(hdrCont.includes('status=ok'))
+  assert.equal(scrubFreeTextSecrets('password=&LeadingAmpPw99').includes('LeadingAmpPw99'), false)
+  assert.equal(scrubFreeTextSecrets('password=&other=1'), 'password=&other=1')
+
+  // 6. Delimiter-prefixed whitespace-formatted JWT + non-JOSE typ/kid-only preserved + Basic >4KiB fails closed
+  const wsHdr = Buffer.from('   {"alg":"HS256"}').toString('base64url')
+  const wsPrefJwt = `doc-${wsHdr}.eyJzdWIiOiJ1MSJ9.SigWsPref123456`
+  assert.equal(scrubText(wsPrefJwt).text.includes('SigWsPref123456'), false)
+  const typOnly = `${Buffer.from('{"typ":"page"}').toString('base64url')}.${Buffer.from('{"row":1}').toString('base64url')}.thumbnail`
+  const kidOnly = `${Buffer.from('{"kid":"catalog"}').toString('base64url')}.${Buffer.from('{"row":1}').toString('base64url')}.thumbnail`
+  assert.equal(scrubText(typOnly).text, typOnly)
+  assert.equal(scrubText(kidOnly).text, kidOnly)
+  const bigBasic = `Basic ${'A'.repeat(4200)}`
+  assert.equal(scrubText(bigBasic).text, '[REDACTED]')
+
+  // 7. Unclosed quoted assignment, JSON-like unquoted value, and unclosed XML tag all signal redactedUnquotedSpan
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. password="unclosed only after finance').redactedUnquotedSpan, true)
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. {"password": secret only after finance}').redactedUnquotedSpan, true)
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. <Password>secret only after finance').redactedUnquotedSpan, true)
+
+  // 8. Mixed arrays preserve scalar entries alongside object fields
+  const mixed = buildBodyShape({ entries: [{ name: 'a' }, 42] })
+  assert.equal(mixed['entries[].name'], 'string')
+  assert.equal(mixed['entries[]'], 'number')
+
+  // 9. Compound ASP.NET cookieless modifier group redacted
+  assert.equal(redactAuditTarget('/(X(1)S(lit3py55t21z5v55vlm25s55))/login.aspx'), '/[REDACTED:seg]/login.aspx')
+})
