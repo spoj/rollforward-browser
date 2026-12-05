@@ -884,4 +884,23 @@ test('Round 3 extract hardening: codec-header 0-byte uninspected, binary {+NUL, 
     isLive: false,
   })
   assert.ok(zeroByteEncoded.completeness.reasons?.includes('encoded-prefix-uninspected'))
+
+  // Round 5: live zero-byte truncated encoded write still emits encoded-prefix-uninspected without inspecting body
+  const liveZeroByteEncoded = extractSemantic({
+    url: new URL('https://ex.test/live-zero-enc'),
+    sanitizedPath: '/live-zero-enc',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-encoding': 'gzip', 'content-type': 'application/octet-stream' },
+    reqType: 'application/octet-stream',
+    decodedBuf: Buffer.alloc(0),
+    bodyComplete: false,
+    transport: 'truncated',
+    transportReasons: ['budget'],
+    isWrite: true,
+    isAuth: false,
+    isLive: true,
+  })
+  assert.ok(liveZeroByteEncoded.completeness.reasons?.includes('encoded-prefix-uninspected'))
 })

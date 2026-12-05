@@ -467,3 +467,45 @@ test('Round 4 redaction hardening: JSON query with ?, encoded matrix %3B, query 
   // 9. Compound ASP.NET cookieless modifier group redacted
   assert.equal(redactAuditTarget('/(X(1)S(lit3py55t21z5v55vlm25s55))/login.aspx'), '/[REDACTED:seg]/login.aspx')
 })
+
+test('Round 5 redaction hardening: sid, array JSON, XML key body, quoted JSON query, linear matrix/empty-form/cookieless, exact closing delimiters, non-canonical >4KiB Basic, enc-only non-JOSE', () => {
+  // 1. Salesforce ?sid=... redacted in URLs and free text
+  assert.equal(redactAuditTarget('https://acme.my.salesforce.com/secur/frontdoor.jsp?sid=00D000000000001!SecretSid99'), 'https://acme.my.salesforce.com/secur/frontdoor.jsp?sid=[REDACTED]')
+  assert.equal(scrubFreeTextSecrets('login failed at https://acme.my.salesforce.com/secur/frontdoor.jsp?sid=00D000000000001!SecretSid99').includes('SecretSid99'), false)
+
+  // 2. Serialized JSON inside JSON array + XML <entry key="password">body</entry>
+  assert.equal(scrubFreeTextSecrets('["{\\"password\\":\\"ArrSecret99\\"}"]').includes('ArrSecret99'), false)
+  assert.equal(scrubFreeTextSecrets('<entry key="password">XmlBodySecret99</entry><ok>keep</ok>'), '<entry>[REDACTED]</entry><ok>keep</ok>')
+
+  // 3. Quoted JSON query containing '?' and compact password=secret? redacted
+  const quotedJson = encodeURIComponent(JSON.stringify(JSON.stringify({ password: 'QuotedQueryPw99', q: 'why?' })))
+  assert.equal(redactAuditTarget(`/api?payload=${quotedJson}`).includes('QuotedQueryPw99'), false)
+  assert.equal(redactAuditTarget('/api?note=password=CompactQ99?').includes('CompactQ99'), false)
+
+  // 4. Exact closing-delimiter tracking for signoff ambiguity (escaped quote, inner brace, unterminated PEM)
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. password="abc\\" only after review').redactedUnquotedSpan, true)
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. {"password": {"inner": {"a": 1} only after review').redactedUnquotedSpan, true)
+  assert.equal(scrubFreeTextSecretsDetailed('Approve. -----BEGIN PRIVATE KEY-----\nMIIE_ONLY_AFTER').redactedUnquotedSpan, true)
+
+  // 5. Punctuation-leading password=]secret scrubbed without corrupting nested empty brackets {{password=}}
+  assert.equal(scrubFreeTextSecrets('password=]BracketPw99').includes('BracketPw99'), false)
+  assert.equal(scrubFreeTextSecrets('{{password=}}'), '{{password=}}')
+
+  // 6. Non-canonical length (4097 = 1 mod 4) Basic credential fails closed; enc-only non-JOSE preserved
+  assert.equal(scrubText(`Basic ${'A'.repeat(4097)}`).text, '[REDACTED]')
+  const encOnly = `${Buffer.from('{"enc":"utf8"}').toString('base64url')}.${Buffer.from('{"row":1}').toString('base64url')}.thumbnail`
+  assert.equal(scrubText(encOnly).text, encOnly)
+
+  // 7. Linear-time matrix %3B, unclosed quoted matrix tail, empty-form & fields, and compound cookieless segments
+  const t0 = performance.now()
+  const okMat = '/items;filter=' + encodeURIComponent(`{"labels":"${'a;'.repeat(2000)}"}`)
+  assert.equal(redactAuditTarget(okMat), okMat)
+  const bigMat = '/items;filter=' + encodeURIComponent(`{"labels":"${'a;'.repeat(5000)}"}`)
+  assert.equal(redactAuditTarget(bigMat).includes('[REDACTED]'), true)
+  assert.equal(redactAuditTarget('/items;filter="unclosed;token=UnclosedMatTok99').includes('UnclosedMatTok99'), false)
+  const manyEmpty = 'password=&'.repeat(4000) + 'ok=1'
+  assert.equal(scrubFreeTextSecrets(manyEmpty), manyEmpty)
+  const longCookieless = `/(` + 'A(1)'.repeat(2000) + ')/page'
+  assert.equal(redactAuditTarget(longCookieless), longCookieless)
+  assert.ok(performance.now() - t0 < 200, `linear Round 5 checks took ${(performance.now() - t0).toFixed(1)}ms`)
+})

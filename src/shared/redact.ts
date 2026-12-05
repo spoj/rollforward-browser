@@ -2,7 +2,7 @@ export const REDACT_V = 2
 export const REDACTED = '[REDACTED]'
 export const REDACTED_SEG = '[REDACTED:seg]'
 
-const ENTIRE_KEY_ONLY = new Set(['auth', 'authorization', 'key', 'session', 'pin', 'pass', 'sig', 'code'])
+const ENTIRE_KEY_ONLY = new Set(['auth', 'authorization', 'key', 'session', 'pin', 'pass', 'sig', 'code', 'sid'])
 const CRED_SUFFIX = new Set(['code', 'key', 'pin', 'pass'])
 const SENSITIVE_MODIFIER = new Set([
   'auth', 'verify', 'verification', 'security', 'sms', 'otp', 'mfa', 'one', 'time',
@@ -52,9 +52,9 @@ const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true })
 
 function isLikelyBasicCredential(tok: string): boolean {
   if (tok.length < 4) return false
+  if (tok.length > 4096) return true
   const norm = tok.replace(/-/g, '+').replace(/_/g, '/')
   if (norm.length % 4 === 1) return false
-  if (tok.length > 4096) return true
   try {
     const buf = Buffer.from(norm, 'base64')
     if (buf.length < 3) return false
@@ -107,7 +107,7 @@ function decodeBase64UrlJsonObject(seg: string): Record<string, unknown> | null 
 }
 
 function isJoseHeaderObject(h: Record<string, unknown>): boolean {
-  return typeof h.alg === 'string' || typeof h.enc === 'string'
+  return typeof h.alg === 'string'
 }
 
 // Single-pass O(N) compact JWS/JWT scanner covering delimiter-prefixed boundaries (e.g. foo-eyJ..., foo_eyJ...),
@@ -129,23 +129,34 @@ function scanJwtsLinear(s: string, replace: boolean): { found: boolean; text: st
     let seg1IsJose = false
     const seg1FullLen = dot1 - seg1ScanStart
     if (seg1FullLen >= 10) {
+      let segDecodeBudget = 8192
       // 1. Check the full segment start (handles leading whitespace headers and headers > 1024 chars in O(1)).
       if (seg1ScanStart === 0 || !isAsciiAlnum(s.charCodeAt(seg1ScanStart - 1))) {
         const seg1 = s.slice(seg1ScanStart, dot1)
-        const hdrObj = seg1.length <= 65536 ? decodeBase64UrlJsonObject(seg1) : null
-        if (hdrObj !== null && isJoseHeaderObject(hdrObj)) {
-          jwtStart = seg1ScanStart
-          seg1IsJose = true
-        } else if (seg1.length > 65536) {
-          jwtStart = seg1ScanStart
-          seg1IsJose = false
+        let headOk = false
+        try {
+          const head = Buffer.from(seg1.slice(0, 16), 'base64url').toString('utf8').trimStart()
+          headOk = head.length === 0 || head[0] === '{'
+        } catch {}
+        if (headOk) {
+          if (seg1.length > segDecodeBudget) {
+            jwtStart = seg1ScanStart
+            seg1IsJose = false
+            segDecodeBudget = 0
+          } else {
+            segDecodeBudget -= seg1.length
+            const hdrObj = decodeBase64UrlJsonObject(seg1)
+            if (hdrObj !== null && isJoseHeaderObject(hdrObj)) {
+              jwtStart = seg1ScanStart
+              seg1IsJose = true
+            }
+          }
         }
       }
       // 2. If not matched at full start, check delimiter-prefixed starts ('-' or '_') strictly inside [seg1ScanStart, dot1 - 10]
-      //    with an O(1) 16-char head precheck and a per-segment decoded-byte budget so worst-case work stays bounded.
-      if (jwtStart < 0) {
+      //    with an O(1) 16-char head precheck and shared per-segment decoded-byte budget so worst-case work stays bounded.
+      if (jwtStart < 0 && segDecodeBudget > 0) {
         const limit = dot1 - 10
-        let segDecodeBudget = 8192
         for (let k = seg1ScanStart; k < limit; k++) {
           const ch = s.charCodeAt(k)
           if (ch !== 45 /* - */ && ch !== 95 /* _ */) continue
@@ -390,22 +401,22 @@ function scrubFreeTextEmbeddedUrls(s: string, depth: number): string {
   })
 }
 
-function readJsonStringEndLocal(s: string, start: number): number {
+function readJsonStringEndLocal(s: string, start: number): { end: number; closed: boolean } {
   let i = start + 1
   const len = s.length
   while (i < len) {
     const c = s.charCodeAt(i)
     if (c === 0x5c) { i += 2; continue }
-    if (c === 0x22) return i + 1
-    if (c === 0x0a || c === 0x0d) return i
+    if (c === 0x22) return { end: i + 1, closed: true }
+    if (c === 0x0a || c === 0x0d) return { end: i, closed: false }
     i++
   }
-  return len
+  return { end: len, closed: false }
 }
 
-function consumeJsonValueEndLocal(s: string, start: number): number {
+function consumeJsonValueEndLocal(s: string, start: number): { end: number; closed: boolean } {
   const len = s.length
-  if (start >= len) return len
+  if (start >= len) return { end: len, closed: false }
   const first = s[start]
   if (first === '"') return readJsonStringEndLocal(s, start)
   if (first === '{' || first === '[') {
@@ -413,15 +424,15 @@ function consumeJsonValueEndLocal(s: string, start: number): number {
     let i = start
     while (i < len) {
       const ch = s[i]
-      if (ch === '"') { i = readJsonStringEndLocal(s, i); continue }
+      if (ch === '"') { i = readJsonStringEndLocal(s, i).end; continue }
       if (ch === '{' || ch === '[') depth++
       else if (ch === '}' || ch === ']') {
         depth--
-        if (depth <= 0) return i + 1
+        if (depth <= 0) return { end: i + 1, closed: true }
       }
       i++
     }
-    return len
+    return { end: len, closed: false }
   }
   let i = start
   while (i < len) {
@@ -429,11 +440,39 @@ function consumeJsonValueEndLocal(s: string, start: number): number {
     if (ch === ',' || ch === '}' || ch === ']' || ch === '\r' || ch === '\n') break
     i++
   }
-  return i
+  const hasWs = /\s/.test(s.slice(start, i).trim())
+  return { end: i, closed: !hasWs }
+}
+
+function scrubNestedJsonStringLiteral(rawValLit: string, depth: number): { replacement?: string; uncertainEnd: boolean } {
+  if (rawValLit.length < 4 || !rawValLit.endsWith('"')) return { uncertainEnd: false }
+  if (!rawValLit.includes('\\"') && !rawValLit.includes('<') && !rawValLit.includes('://') && !rawValLit.includes(':') && !rawValLit.includes('=')) {
+    return { uncertainEnd: false }
+  }
+  const looksContainer = /\\?"[\s]*[{\[]/.test(rawValLit.slice(0, 64))
+  if (rawValLit.length > 16_384 && looksContainer) {
+    return { replacement: `"${REDACTED}"`, uncertainEnd: false }
+  }
+  if (depth >= 3) {
+    return looksContainer || rawValLit.includes('\\"') ? { replacement: `"${REDACTED}"`, uncertainEnd: false } : { uncertainEnd: false }
+  }
+  if (rawValLit.length <= 16_384) {
+    try {
+      const inner = JSON.parse(rawValLit)
+      if (typeof inner === 'string') {
+        const sub = scrubFreeTextSecretsDetailed(inner, { depth: depth + 1 })
+        if (sub.text !== inner) {
+          return { replacement: JSON.stringify(sub.text), uncertainEnd: sub.redactedUnquotedSpan }
+        }
+      }
+    } catch {}
+  }
+  return { uncertainEnd: false }
 }
 
 function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: string; uncertainEnd: boolean } {
-  if (!text.includes('"') || !text.includes(':')) return { text, uncertainEnd: false }
+  if (!text.includes('"')) return { text, uncertainEnd: false }
+  if (!text.includes(':') && !text.includes('\\"')) return { text, uncertainEnd: false }
   const len = text.length
   const parts: string[] = []
   let copyFrom = 0
@@ -441,7 +480,8 @@ function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: 
   let uncertainEnd = false
   while (i < len) {
     if (text.charCodeAt(i) !== 0x22) { i++; continue }
-    const strEnd = readJsonStringEndLocal(text, i)
+    const strRes = readJsonStringEndLocal(text, i)
+    const strEnd = strRes.end
     let ws = strEnd
     while (ws < len) {
       const c = text.charCodeAt(ws)
@@ -450,8 +490,8 @@ function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: 
     }
     if (ws < len && text.charCodeAt(ws) === 0x3a) {
       const rawLit = text.slice(i, strEnd)
-      let key = rawLit.endsWith('"') && rawLit.length >= 2 ? rawLit.slice(1, -1) : rawLit.slice(1)
-      if (rawLit.endsWith('"') && rawLit.includes('\\')) {
+      let key = strRes.closed && rawLit.length >= 2 ? rawLit.slice(1, -1) : rawLit.slice(1)
+      if (strRes.closed && rawLit.includes('\\')) {
         try {
           const parsed = JSON.parse(rawLit)
           if (typeof parsed === 'string') key = parsed
@@ -470,57 +510,43 @@ function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: 
         parts.push(keyRedacted ? `"${REDACTED}"` : rawLit)
         if (valSensitive) {
           parts.push(text.slice(strEnd, valStart))
-          const valEnd = consumeJsonValueEndLocal(text, valStart)
-          if (valStart < len) {
-            const vf = text[valStart]
-            if (vf === '"') {
-              if (valEnd <= valStart + 1 || text[valEnd - 1] !== '"') uncertainEnd = true
-            } else if (vf === '{' || vf === '[') {
-              const closeCh = vf === '{' ? '}' : ']'
-              if (valEnd <= valStart + 1 || text[valEnd - 1] !== closeCh) uncertainEnd = true
-            } else if (/\s/.test(text.slice(valStart, valEnd).trim())) {
-              uncertainEnd = true
-            }
-          }
+          const valRes = consumeJsonValueEndLocal(text, valStart)
+          if (!valRes.closed) uncertainEnd = true
           parts.push(`"${REDACTED}"`)
-          i = valEnd
-          copyFrom = valEnd
+          i = valRes.end
+          copyFrom = valRes.end
           continue
         }
         i = ws + 1
         copyFrom = strEnd
         continue
       }
-      // For a non-sensitive JSON member whose value is a quoted string containing serialized JSON/XML/HTML/KV, scrub inside it.
-      if (depth < 3 && valStart < len && text.charCodeAt(valStart) === 0x22) {
-        const valEnd = readJsonStringEndLocal(text, valStart)
-        const rawValLit = text.slice(valStart, valEnd)
-        if (rawValLit.length >= 4 && rawValLit.endsWith('"') && (rawValLit.includes('\\"') || rawValLit.includes('<') || rawValLit.includes('://') || rawValLit.includes(':') || rawValLit.includes('='))) {
-          if (rawValLit.length > 16_384 && /\\?"[\s]*[{\[]/.test(rawValLit.slice(0, 64))) {
-            parts.push(text.slice(copyFrom, valStart), `"${REDACTED}"`)
-            copyFrom = valEnd
-            i = valEnd
+      if (valStart < len && text.charCodeAt(valStart) === 0x22) {
+        const valStr = readJsonStringEndLocal(text, valStart)
+        if (valStr.closed) {
+          const nested = scrubNestedJsonStringLiteral(text.slice(valStart, valStr.end), depth)
+          if (nested.replacement !== undefined) {
+            if (nested.uncertainEnd) uncertainEnd = true
+            parts.push(text.slice(copyFrom, valStart), nested.replacement)
+            copyFrom = valStr.end
+            i = valStr.end
             continue
-          }
-          if (rawValLit.length <= 16_384) {
-            try {
-              const inner = JSON.parse(rawValLit)
-              if (typeof inner === 'string') {
-                const sub = scrubFreeTextSecretsDetailed(inner, { depth: depth + 1 })
-                if (sub.text !== inner) {
-                  if (sub.redactedUnquotedSpan) uncertainEnd = true
-                  parts.push(text.slice(copyFrom, valStart), JSON.stringify(sub.text))
-                  copyFrom = valEnd
-                  i = valEnd
-                  continue
-                }
-              }
-            } catch {}
           }
         }
       }
       i = ws + 1
       continue
+    }
+    // Non-key JSON string literal (e.g. inside an array ["{\"password\":\"...\"}"] or standalone JSON string)
+    if (strRes.closed) {
+      const nested = scrubNestedJsonStringLiteral(text.slice(i, strEnd), depth)
+      if (nested.replacement !== undefined) {
+        if (nested.uncertainEnd) uncertainEnd = true
+        parts.push(text.slice(copyFrom, i), nested.replacement)
+        copyFrom = strEnd
+        i = strEnd
+        continue
+      }
     }
     i = strEnd
   }
@@ -628,7 +654,7 @@ function scrubXmlSensitiveTagsDetailed(text: string): { text: string; uncertainE
       break
     }
     if (!sensitiveTag) {
-      // Also scrub credential-bearing <entry key="password" value="..."/> or <param name="token" value="..."/> elements.
+      // Also scrub credential-bearing <entry key="password" value="..."/> or <entry key="password">secret</entry> elements.
       const attrs = parseTagAttrs(text, lt + 1 + tagName.length, gt)
       const hasSensNameAttr = attrs.some(a => (a.name === 'key' || a.name === 'name' || a.name === 'id') && (() => {
         const d = decodeHtmlAttrValue(a.val)
@@ -644,9 +670,15 @@ function scrubXmlSensitiveTagsDetailed(text: string): { text: string; uncertainE
           i = gt + 1
           continue
         }
+        // No value attribute: if not self-closing, fall through to scrub the element's text body!
+        if (text[gt - 1] === '/') {
+          i = gt + 1
+          continue
+        }
+      } else {
+        i = gt + 1
+        continue
       }
-      i = gt + 1
-      continue
     }
     const isSelfClosing = text[gt - 1] === '/'
     if (isSelfClosing) {
@@ -904,12 +936,12 @@ function scrubSensitiveKvAssignments(s: string): { text: string; redactedUnquote
     }
     if (ch === '"' || ch === "'") {
       let end = valStart + 1
+      let closed = false
       while (end < len) {
         if (s[end] === '\\') { end += 2; continue }
-        if (s[end] === ch) { end++; break }
+        if (s[end] === ch) { end++; closed = true; break }
         end++
       }
-      const closed = end > valStart + 1 && s[end - 1] === ch
       if (!closed) redactedUnquotedSpan = true
       const inner = s.slice(valStart + 1, closed ? end - 1 : end)
       if (inner !== REDACTED) {
@@ -940,12 +972,17 @@ function scrubSensitiveKvAssignments(s: string): { text: string; redactedUnquote
       if (c === '\r' || c === '\n' || c === '"' || c === "'" || c === '&' || c === ';' || c === ',' || c === '}' || c === ']' || c === '>') break
       end++
     }
-    // Handle punctuation-leading sensitive values (e.g. "password=&secret!" or "password=;secret") without breaking empty form params ("password=&other=1").
-    if (end === valStart && (ch === '&' || ch === ';' || ch === ',')) {
+    // Handle punctuation-leading sensitive values (e.g. "password=&secret!", "password=]secret") in strictly O(N) without breaking empty form params ("password=&other=1") or nested closing brackets ("{{password=}}").
+    if (end === valStart && (ch === '&' || ch === ';' || ch === ',' || ch === ']' || ch === '}')) {
       let tokEnd = valStart + 1
-      while (tokEnd < len && s[tokEnd] !== ' ' && s[tokEnd] !== '\t' && s[tokEnd] !== '\r' && s[tokEnd] !== '\n') tokEnd++
-      const cand = s.slice(valStart + 1, tokEnd)
-      if (cand.length > 0 && !cand.includes('=')) {
+      let sawEq = false
+      while (tokEnd < len) {
+        const c = s[tokEnd]
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '&' || c === ';' || c === ',') break
+        if (c === '=') { sawEq = true; break }
+        tokEnd++
+      }
+      if (tokEnd > valStart + 1 && !sawEq && ((ch !== ']' && ch !== '}') || /[^}\]>)]/.test(s.slice(valStart + 1, tokEnd)))) {
         end = tokEnd
         redactedUnquotedSpan = true
       }
@@ -973,6 +1010,9 @@ export function scrubFreeTextSecretsDetailed(
   if (!input) return { text: input, redactedUnquotedSpan: false }
   const depth = opts?.depth ?? 0
   let redactedUnquotedSpan = false
+  if (input.includes('PRIVATE KEY') && /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(input) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(input)) {
+    redactedUnquotedSpan = true
+  }
   let out = scrubText(input).text
   if (!opts?.skipUrls && out.includes('://')) out = scrubFreeTextEmbeddedUrls(out, depth)
   const beforeHeader = out
@@ -990,7 +1030,7 @@ export function scrubFreeTextSecretsDetailed(
     out = xmlRes.text
     if (xmlRes.uncertainEnd) redactedUnquotedSpan = true
   }
-  if (out.includes('"') && out.includes(':')) {
+  if (out.includes('"') && (out.includes(':') || out.includes('\\"'))) {
     const jsonRes = scrubJsonLikeSensitiveValuesDetailed(out, depth)
     out = jsonRes.text
     if (jsonRes.uncertainEnd) redactedUnquotedSpan = true
@@ -1365,14 +1405,42 @@ function hasSensitiveStructuredValue(raw: string, urlDepth = 0): boolean {
   return false
 }
 
-const COOKIELESS_SESSION_SEG_RE = /^\((?:[A-Za-z]\([A-Za-z0-9_-]+\))*[ASFNasfn]\([A-Za-z0-9_-]{12,}\)(?:[A-Za-z]\([A-Za-z0-9_-]+\))*\)$/
+// Linear O(N) matcher for single or compound ASP.NET cookieless modifier groups, e.g. "(S(...))" or "(X(1)S(...))".
+function isCookielessSessionSegment(seg: string): boolean {
+  const len = seg.length
+  if (len < 16 || seg[0] !== '(' || seg[len - 1] !== ')') return false
+  let i = 1
+  const end = len - 1
+  let hasSessionMod = false
+  while (i < end) {
+    const mod = seg[i]
+    const mc = seg.charCodeAt(i)
+    const isLetter = (mc >= 65 && mc <= 90) || (mc >= 97 && mc <= 122)
+    if (!isLetter || i + 1 >= end || seg[i + 1] !== '(') return false
+    const valStart = i + 2
+    let p = valStart
+    while (p < end && seg[p] !== ')') {
+      const c = seg.charCodeAt(p)
+      if (!isJwtChar(c)) return false
+      p++
+    }
+    if (p >= end || p === valStart) return false
+    const lowerMod = mod.toLowerCase()
+    if ((lowerMod === 's' || lowerMod === 'a' || lowerMod === 'f' || lowerMod === 'n') && p - valStart >= 12) {
+      hasSessionMod = true
+    }
+    i = p + 1
+  }
+  return hasSessionMod
+}
 
+// Single-pass O(N) matrix parameter segment sanitizer that preserves JSON container/string boundaries across literal ';' and '%3B'.
 function sanitizeMatrixSegment(seg: string, urlDepth = 0): string {
   const tokens = seg.split(/(;|%3b)/i)
   const base = tokens[0]
   if (base) {
     const baseDec = safeDecodeURIComponent(base)
-    if (GRAPH_SHARE_TOKEN_RE.test(baseDec) || COOKIELESS_SESSION_SEG_RE.test(baseDec) || isSensitiveValue(baseDec) || isHighEntropyPathToken(baseDec)) {
+    if (GRAPH_SHARE_TOKEN_RE.test(baseDec) || isCookielessSessionSegment(baseDec) || isSensitiveValue(baseDec) || isHighEntropyPathToken(baseDec)) {
       return REDACTED_SEG
     }
   }
@@ -1396,16 +1464,64 @@ function sanitizeMatrixSegment(seg: string, urlDepth = 0): string {
     }
     const k = decParam.slice(0, eq)
     let v = decParam.slice(eq + 1)
-    // Preserve container-shaped JSON values that contain percent-encoded semicolons (%3B) inside the value.
     const vTrim = v.trim()
-    if ((vTrim.startsWith('{') || vTrim.startsWith('[')) && !parseJsonSafe(vTrim).ok) {
-      while (i + 2 < tokens.length && tokens[i + 2].toLowerCase() === '%3b') {
-        rawParam += tokens[i + 2] + (tokens[i + 3] ?? '')
-        decParam = safeDecodeURIComponent(rawParam)
-        v = decParam.slice(eq + 1)
-        i += 2
-        if (parseJsonSafe(v.trim()).ok) break
+    // Single forward scan across any literal ';' or '%3B' inside a JSON container or quoted JSON string (no repeated JSON.parse).
+    if (vTrim.startsWith('{') || vTrim.startsWith('[') || vTrim.startsWith('"')) {
+      const scanChunk = (chunk: string, st: { inStr: boolean; esc: boolean; depth: number; started: boolean; done: boolean }) => {
+        for (let idx = 0; idx < chunk.length; idx++) {
+          const ch = chunk[idx]
+          if (!st.started) {
+            if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue
+            st.started = true
+            if (ch === '"') { st.inStr = true; continue }
+            if (ch === '{' || ch === '[') { st.depth = 1; continue }
+            st.done = true
+            return
+          }
+          if (st.inStr) {
+            if (st.esc) { st.esc = false; continue }
+            if (ch === '\\') { st.esc = true; continue }
+            if (ch === '"') {
+              st.inStr = false
+              if (st.depth === 0) { st.done = true; return }
+            }
+            continue
+          }
+          if (ch === '"') { st.inStr = true; continue }
+          if (ch === '{' || ch === '[') st.depth++
+          else if (ch === '}' || ch === ']') {
+            st.depth--
+            if (st.depth <= 0) { st.done = true; return }
+          }
+        }
       }
+      const st = { inStr: false, esc: false, depth: 0, started: false, done: false }
+      scanChunk(v, st)
+      let totalLen = v.length
+      let exceeded = totalLen > 8192
+      let mergedAny = false
+      while (!st.done && !exceeded && i + 2 < tokens.length) {
+        const nextSep = tokens[i + 2]
+        const nextRaw = tokens[i + 3] ?? ''
+        const nextDec = safeDecodeURIComponent(nextRaw)
+        rawParam += nextSep + nextRaw
+        mergedAny = true
+        totalLen += 1 + nextDec.length
+        if (totalLen > 8192) { exceeded = true; i += 2; break }
+        scanChunk(';' + nextDec, st)
+        i += 2
+      }
+      if (exceeded || (!st.done && mergedAny)) {
+        const keySensitive = isSensitiveValue(k) || isHighEntropyPathToken(k) || isCredentialBearingKey(k, urlDepth + 1)
+        const safeK = keySensitive ? REDACTED : k.replace(/[;/?#]/g, '')
+        out.push(sep, `${safeK}=${REDACTED}`)
+        changed = true
+        // Skip remaining unclosed structured tail so no trailing sensitive member leaks.
+        i = tokens.length
+        break
+      }
+      decParam = safeDecodeURIComponent(rawParam)
+      v = decParam.slice(eq + 1)
     }
     const keySensitive = isSensitiveValue(k) || isHighEntropyPathToken(k) || isCredentialBearingKey(k, urlDepth + 1)
     const valSensitive = isSensitiveKey(k) || isSensitiveContainerKey(k) || isSensitiveValue(v) || isHighEntropyPathToken(v) || hasSensitiveStructuredValue(v, urlDepth)
@@ -1427,7 +1543,7 @@ export function sanitizePath(pathname: string, urlDepth = 0): string {
     if (!seg || seg === REDACTED_SEG || seg === REDACTED) return seg
     const dec = safeDecodeURIComponent(seg)
     if (dec.includes(';')) return sanitizeMatrixSegment(seg, urlDepth)
-    if (GRAPH_SHARE_TOKEN_RE.test(dec) || COOKIELESS_SESSION_SEG_RE.test(dec) || isSensitiveValue(dec) || isHighEntropyPathToken(dec)) return REDACTED_SEG
+    if (GRAPH_SHARE_TOKEN_RE.test(dec) || isCookielessSessionSegment(dec) || isSensitiveValue(dec) || isHighEntropyPathToken(dec)) return REDACTED_SEG
     if (dec.includes('[REDACTED')) {
       const stripped = dec.replace(/\[REDACTED(?::seg)?\]/g, '').replace(/^[_-]+|[_-]+$/g, '')
       if (isHighEntropyPathToken(stripped)) return REDACTED_SEG
@@ -1461,14 +1577,15 @@ function sanitizeQuery(rawSearch: string, mode: 'template' | 'values', depth = 0
       ? REDACTED
       : mode === 'template' && isDataLikeKey(p.key) ? '<key>' : p.rawKey
     const valTrim = p.val.trim()
-    const isJsonContainer = valTrim.startsWith('{') || valTrim.startsWith('[')
-    const isNestedUrlLike = mode === 'values' && !isJsonContainer && (
-      /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) || p.val.startsWith('/') || (p.val.includes('?') && !/\s/.test(p.val))
+    const isJsonContainer = valTrim.startsWith('{') || valTrim.startsWith('[') || (valTrim.startsWith('"') && valTrim.endsWith('"') && valTrim.length >= 2)
+    const isExplicitUrl = mode === 'values' && !isJsonContainer && (
+      /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(p.val) || p.val.startsWith('/')
     )
-    const nestedUrlSecret = isNestedUrlLike && (depth >= 2 || redactAuditTarget(p.val, depth + 1) !== p.val)
-    const structuredSecret = mode === 'values' && !isNestedUrlLike && (
+    const hasQuerySep = mode === 'values' && !isJsonContainer && !isExplicitUrl && p.val.includes('?') && !/\s/.test(p.val)
+    const nestedUrlSecret = (isExplicitUrl || hasQuerySep) && (depth >= 2 || redactAuditTarget(p.val, depth + 1) !== p.val)
+    const structuredSecret = mode === 'values' && !isExplicitUrl && (
       hasSensitiveStructuredValue(p.val, depth + 1) ||
-      scrubFreeTextSecrets(p.val, { depth: depth + 1 }) !== p.val
+      scrubFreeTextSecrets(p.val, { depth: depth + 1, skipUrls: hasQuerySep }) !== p.val
     )
     const valSensitive = isSensitiveKey(p.key) || isSensitiveContainerKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal)
       || (mode === 'values' && (isHighEntropyPathToken(p.val) || nestedUrlSecret || structuredSecret))

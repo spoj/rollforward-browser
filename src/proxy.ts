@@ -542,7 +542,7 @@ export function startProxy(
     const sanUrl = url ? sanitizeUrl(url) : sanitizeUrl(req.url ?? '/')
     const dest = sanitizeDest(hdrs)
     const navMode = typeof hdrs['sec-fetch-mode'] === 'string' ? hdrs['sec-fetch-mode'].toLowerCase() : ''
-    const isDocumentNav = dest === 'document' || (!dest && (navMode === 'navigate' || (typeof hdrs.accept === 'string' && /\btext\/html\b/i.test(hdrs.accept))))
+    const isDocumentNav = dest === 'document' || (!dest && (navMode === 'navigate' || (!navMode && typeof hdrs.accept === 'string' && /\btext\/html\b/i.test(hdrs.accept))))
     const logoutNav = extra.dispatched !== false && !extra.fallbackReason && kind === 'http' && isDocumentNav && url ? isLogoutUrl(url.href) : false
     const from = typeof hdrs.referer === 'string' && hdrs.referer ? sanitizeUrl(hdrs.referer).url : undefined
     const prefixBuf = extra.prefixBuf ?? Buffer.alloc(0)

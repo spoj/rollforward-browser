@@ -467,4 +467,9 @@ test('proxy stamps logoutNav on raw document navigations before query templating
   await sendBlocked('GET', '/logout', { 'sec-fetch-dest': 'document' })
   const blockedEntry = blockedLog.find((e): e is V2Entry => !e.rec && e.blocked !== undefined)!
   assert.equal(blockedEntry.logoutNav, undefined)
+
+  // Round 5: missing sec-fetch-dest with sec-fetch-mode:cors + accept:text/html must NOT stamp logoutNav:true
+  await sendReq('GET', '/logout?from=cors', { 'sec-fetch-mode': 'cors', accept: 'text/html' })
+  const corsEntry = log.find((e): e is V2Entry => !e.rec && e.url.includes('from='))!
+  assert.equal(corsEntry.logoutNav, undefined)
 })
