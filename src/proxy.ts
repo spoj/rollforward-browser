@@ -155,7 +155,6 @@ function createPrefixTee(
     chunks.push(Buffer.from(chunk.subarray(0, take)))
     len += take
     if (chunk.length > take) freeze(false, '>64KiB')
-    else if (len === MAX_PREFIX_BYTES) freeze(req.readableEnded, req.readableEnded ? undefined : '>=64KiB')
   })
   req.on('end', () => { if (!frozen) freeze(true) })
 

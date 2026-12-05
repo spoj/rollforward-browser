@@ -6,6 +6,7 @@ import {
   decodePathSegmentsStrict,
   decompressPrefix,
   extractSemantic,
+  isStructuredBody,
   normalizeContentType,
 } from '../src/extract.ts'
 
@@ -404,11 +405,13 @@ test('sync decompressPrefix decodes gzip/deflate/br within 64 KiB and omits over
     assert.equal(res.buf.toString(), small.toString(), enc)
   }
 
-  // >64 KiB decompressed output fails closed with reason: 'encoded'
+  // >64 KiB decompressed output distinguishes bounded prefix limit from corrupt encoding
   const big = Buffer.from('x'.repeat(100_000))
   const over = decompressPrefix(zlib.gzipSync(big), 'gzip', true)
-  assert.equal(over.ok, false)
-  assert.equal(over.reason, 'encoded')
+  assert.equal(over.ok, true)
+  assert.equal(over.decode, 'truncated')
+  assert.equal(over.decodeComplete, false)
+  assert.equal(over.reason, 'encoded-prefix-limit')
 
   // Corrupt, unsupported, or prototype-chain encodings fail closed with reason: 'encoded' (B-35)
   assert.equal(decompressPrefix(Buffer.from('not-gzip'), 'gzip', true).reason, 'encoded')
@@ -531,4 +534,73 @@ test('buildScrubbedBodyPreview scrubs secrets across JSON, dup-key JSON, form, X
   assert.equal(buildScrubbedBodyPreview(Buffer.from('raw'), 'application/octet-stream'), undefined)
   assert.equal(buildScrubbedBodyPreview(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]), 'text/plain'), undefined)
   assert.equal(buildScrubbedBodyPreview(Buffer.from([0xff, 0xfe, 0xfd]), 'text/plain'), undefined)
+})
+
+test('preview redaction closes embedded JSON/form/HTML leaks, runs linearly on 64 KiB URL delimiters, and preserves ambiguous-path integrity', () => {
+  // Embedded KV secret inside JSON string leaf (S1-01)
+  const kvInJson = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ note: 'Server=db.local;Password=InlineDbPass99;User=sa', keep: 'invoice-42' })),
+    'application/json',
+  )
+  assert.ok(kvInJson && kvInJson.includes('invoice-42'))
+  assert.equal(kvInJson!.includes('InlineDbPass99'), false)
+
+  // Serialized JSON inside form field and JSON string leaf (S3-07)
+  const formJson = buildScrubbedBodyPreview(
+    Buffer.from('context=' + encodeURIComponent(JSON.stringify({ password: 'FormInnerPw77', item: 'ok' }))),
+    'application/x-www-form-urlencoded',
+  )
+  assert.ok(formJson && formJson.includes('ok'))
+  assert.equal(formJson!.includes('FormInnerPw77'), false)
+
+  const jsonInJson = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({ blob: JSON.stringify({ password: 'NestedJsonPw88', label: 'safe' }) })),
+    'application/json',
+  )
+  assert.ok(jsonInJson && jsonInJson.includes('safe'))
+  assert.equal(jsonInJson!.includes('NestedJsonPw88'), false)
+
+  // HTML bodies suppressed & <input type=password|hidden> inside JSON string leaves redacted independent of attribute order (S3-06)
+  assert.equal(
+    buildScrubbedBodyPreview(Buffer.from('<form><input type="password" value="HtmlBodyPw55"></form>'), 'text/html'),
+    undefined,
+  )
+  const htmlInJson = buildScrubbedBodyPreview(
+    Buffer.from(JSON.stringify({
+      html: '<form><input value="RevOrderPw11" type="password"><input type="hidden" name="__RequestVerificationToken" value="CsrfTok22"><input type="text" name="memo" value="KeepMe"></form>',
+    })),
+    'application/json',
+  )
+  assert.ok(htmlInJson && htmlInJson.includes('KeepMe'))
+  assert.equal(htmlInJson!.includes('RevOrderPw11'), false)
+  assert.equal(htmlInJson!.includes('CsrfTok22'), false)
+
+  // Linear-time embedded URL delimiter stripping (S1-02 / S2-11 / S3-16)
+  const nasty = `see https://ex.test/p${')'.repeat(60_000)}`
+  const t0 = performance.now()
+  const out = buildScrubbedBodyPreview(Buffer.from(nasty), 'text/plain')
+  assert.ok(out && performance.now() - t0 < 200, `linear URL scrub took ${(performance.now() - t0).toFixed(1)}ms`)
+
+  // Ambiguous path preserves rawDupKeys and decodeError (S1-10)
+  const amb = extractSemantic({
+    url: new URL('https://ex.test/a/%252f/b'),
+    sanitizedPath: '/a/%252f/b',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: { 'content-type': 'application/json' },
+    reqType: 'application/json',
+    decodedBuf: Buffer.from('{"a":1,"a":2}'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+    decodeResult: { ok: false, buf: Buffer.alloc(0), decodeComplete: false, decode: 'error', truncated: false, reason: 'encoded' },
+  })
+  assert.equal(amb.completeness.decode, 'error')
+
+  // Plain CSV is not classified as a structured API RPC body (Sol S1-05)
+  assert.equal(isStructuredBody(Buffer.from('id,amount\n1,100\n'), 'text/csv'), false)
+  assert.equal(isStructuredBody(Buffer.from('{"a":1}'), 'text/plain'), true)
 })

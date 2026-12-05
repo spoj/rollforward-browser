@@ -247,3 +247,44 @@ test('CdpSessionTap buckets secret/data-like method names (B-36) and unwraps Tar
   assert.equal(bigCall.bytes, Buffer.byteLength(fnDecl, 'utf8'))
   assert.equal(bigCall.sha256, crypto.createHash('sha256').update(fnDecl).digest('hex'))
 })
+
+test('CDP tap preserves real Chromium methods, caps custom schemes, and excludes routine drive chatter from detailed cap', () => {
+  const tap = new CdpSessionTap({ isLive: () => false, maxEntries: 10 })
+  const drive = tap.attachConnection({ live: true, driveVault: true })
+  const agent = tap.attachConnection()
+
+  // Routine high-frequency drive chatter must not consume detailed entry slots (S3-12 / S2-10)
+  for (let i = 0; i < 50; i++) {
+    drive.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: i + 1, method: 'Page.screencastFrameAck', params: { sessionId: i } }))))
+    drive.feed(encodeWsFrame(Buffer.from(JSON.stringify({ id: 100 + i, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: i, y: i } }))))
+  }
+  // Real Chromium method names longer/higher-entropy than data-key heuristic stay intact (S3-11)
+  agent.feed(encodeWsFrame(Buffer.from(JSON.stringify({
+    id: 200,
+    method: 'Page.addScriptToEvaluateOnNewDocument',
+    params: { source: 'window.__x = 1' },
+  }))))
+  agent.feed(encodeWsFrame(Buffer.from(JSON.stringify({
+    id: 201,
+    method: 'DOM.pushNodesByBackendIdsToFrontend',
+    params: { backendNodeIds: [1] },
+  }))))
+  // Unbounded custom non-HTTP scheme emits fixed marker without leaking scheme text (Sol S3-04)
+  agent.feed(encodeWsFrame(Buffer.from(JSON.stringify({
+    id: 202,
+    method: 'Page.navigate',
+    params: { url: `customsecretscheme${'x'.repeat(200)}:payload` },
+  }))))
+  tap.seal()
+
+  const entries = tap.entries.filter((e): e is CdpEntry => e.rec !== '_tap.summary')
+  assert.equal(entries.length, 3, 'drive chatter left detailed slots open for agent commands')
+  assert.ok(entries.some(e => e.method === 'Page.addScriptToEvaluateOnNewDocument' && typeof e.sha256 === 'string'))
+  assert.ok(entries.some(e => e.method === 'DOM.pushNodesByBackendIdsToFrontend'))
+  const nav = entries.find(e => e.method === 'Page.navigate')!
+  assert.equal(nav.url, '_custom:[REDACTED]')
+  const summary = tap.entries.find(e => e.rec === '_tap.summary') as any
+  assert.equal(summary.methodCounts['Page.screencastFrameAck'], 50)
+  assert.equal(summary.methodCounts['Input.dispatchMouseEvent'], 50)
+  assert.equal(summary.droppedCdp, 0)
+})

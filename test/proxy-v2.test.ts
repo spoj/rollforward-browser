@@ -428,3 +428,21 @@ test('proxy V2 entries emit pure HTTP rest descriptors without graphqlOp, soapac
   assert.equal(budgetEntry.reqOmitted, 'budget')
   assert.equal('bodyPreview' in budgetEntry, false)
 })
+
+test('exact 65,536-byte body is marked complete while 65,537 bytes is marked truncated (S3-14)', async t => {
+  const { sendReq, log } = await setupHarness(t)
+  const exact64k = Buffer.from(`{"pad":"${'a'.repeat(65_536 - 10)}"}`)
+  assert.equal(exact64k.length, 65_536)
+  const over64k = Buffer.from(`{"pad":"${'a'.repeat(65_537 - 10)}"}`)
+  assert.equal(over64k.length, 65_537)
+
+  await sendReq('POST', '/exact64k', { 'content-type': 'application/json' }, exact64k)
+  await sendReq('POST', '/over64k', { 'content-type': 'application/json' }, over64k)
+
+  const eExact = log.find((e): e is V2Entry => !e.rec && e.path === '/exact64k')!
+  const eOver = log.find((e): e is V2Entry => !e.rec && e.path === '/over64k')!
+  assert.equal(eExact.bodyComplete, true)
+  assert.equal(eExact.completeness.transport, 'complete')
+  assert.equal(eOver.bodyComplete, false)
+  assert.equal(eOver.completeness.transport, 'truncated')
+})

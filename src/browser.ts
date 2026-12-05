@@ -303,7 +303,8 @@ export class BrowserSession {
     const dropped =
       Math.max(0, httpTail.length - httpWindow.length) +
       Math.max(0, cdpTail.length - cdpWindow.length) +
-      Math.max(0, raw.length - events.length)
+      Math.max(0, raw.length - events.length) +
+      this.cdpTap.dropped
 
     return {
       live: this.drivers > 0,

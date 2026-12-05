@@ -8,7 +8,7 @@ import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
 import { ByteBudget, type AuditV2Config, type V2Entry } from './proxy.ts'
 
-const VERSION = '0.3.7'
+const VERSION = '0.3.8'
 const port = Number(process.env.BROWSER_PORT ?? 8797)
 const host = process.env.BROWSER_HOST ?? '127.0.0.1'
 const postTtlGcMs = Number(process.env.BROWSER_POST_TTL_GC_MS ?? 25 * 60_000)

@@ -1,4 +1,7 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
 import { page } from './page.ts'
 import {
   isDataLikeKey,
@@ -227,7 +230,27 @@ export class WsFrameParser {
 
 const sha256Hex = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
 
+function loadKnownCdpMethods(): ReadonlySet<string> {
+  const methods = new Set<string>(EVAL_SCRIPT_METHODS)
+  try {
+    const req = createRequire(import.meta.url)
+    const dtsPath = path.join(path.dirname(req.resolve('playwright-core/package.json')), 'types', 'protocol.d.ts')
+    const src = fs.readFileSync(dtsPath, 'utf8')
+    for (const m of src.matchAll(/^\s+"([A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*)":/gm)) {
+      methods.add(m[1])
+    }
+  } catch {}
+  return methods
+}
+const KNOWN_CDP_METHODS = loadKnownCdpMethods()
+
+const SAFE_NON_HTTP_SCHEMES = new Set([
+  'about:', 'data:', 'blob:', 'javascript:', 'file:', 'chrome:', 'chrome-extension:',
+  'devtools:', 'mailto:', 'tel:', 'view-source:',
+])
+
 function sanitizeCdpMethod(raw: string): string {
+  if (KNOWN_CDP_METHODS.has(raw)) return raw
   if (Buffer.byteLength(raw, 'utf8') > MAX_METHOD_NAME_BYTES || !SAFE_CDP_METHOD_RE.test(raw)) return '_unknown'
   if (isSensitiveValue(raw) || raw.split('.').some(part => isDataLikeKey(part))) return '_unknown'
   return scrubText(raw).text === raw ? raw : '_unknown'
@@ -254,11 +277,14 @@ function sanitizeNavUrl(rawUrl: unknown, vault?: SecretVault): string {
   if (/^about:(?:blank|srcdoc)$/i.test(stripped)) {
     return vault && vault.scrub(stripped).count > 0 ? '[REDACTED]' : stripped.toLowerCase()
   }
-  const rawScheme = stripped.slice(0, parsed.protocol.length)
-  if (vault && (vault.scrub(parsed.protocol).count > 0 || vault.scrub(rawScheme).count > 0)) {
-    return '[REDACTED]'
+  if (SAFE_NON_HTTP_SCHEMES.has(parsed.protocol)) {
+    const rawScheme = stripped.slice(0, parsed.protocol.length)
+    if (vault && (vault.scrub(parsed.protocol).count > 0 || vault.scrub(rawScheme).count > 0)) {
+      return '[REDACTED]'
+    }
+    return `${parsed.protocol}[REDACTED]`
   }
-  return `${parsed.protocol}[REDACTED]`
+  return '_custom:[REDACTED]'
 }
 
 export type CdpTapOptions = {
@@ -347,6 +373,15 @@ export class CdpSessionTap {
 
     const safeMethod = sanitizeCdpMethod(rawMethod)
     this.countMethod(rawMethod, safeMethod)
+
+    // Routine high-frequency screencast acknowledgements and pointer movements are counted in methodCounts
+    // without consuming detailed audit slots reserved for navigations, uploads, scripts, and discrete actions.
+    if (
+      rawMethod === 'Page.screencastFrameAck' ||
+      (rawMethod === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved')
+    ) {
+      return
+    }
 
     if (rawMethod === 'Target.sendMessageToTarget' && typeof params.message === 'string') {
       if (depth >= 2) {

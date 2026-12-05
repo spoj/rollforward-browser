@@ -96,7 +96,17 @@ export function decompressPrefix(
       decode: bodyComplete ? 'complete' : 'truncated',
       truncated: !bodyComplete,
     }
-  } catch {
+  } catch (err: any) {
+    if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+      return {
+        ok: true,
+        buf: Buffer.alloc(0),
+        decodeComplete: false,
+        decode: 'truncated',
+        truncated: true,
+        reason: 'encoded-prefix-limit',
+      }
+    }
     return { ok: false, buf: Buffer.alloc(0), decodeComplete: false, decode: 'error', truncated: false, reason: 'encoded' }
   }
 }
@@ -187,6 +197,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       transportReasons: reasons,
       isWrite: input.isWrite,
       isLive: input.isLive,
+      includePreview: false,
     })
 
     let reqTrunc: true | undefined
