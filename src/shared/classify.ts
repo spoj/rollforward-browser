@@ -1,6 +1,7 @@
 import {
   buildBodyShape,
   buildFormBodyShape,
+  isCredentialBearingKey,
   isDataLikeKey,
   isSensitiveContainerKey,
   isSensitiveKey,
@@ -9,6 +10,8 @@ import {
   parseJsonSafe,
   redactAuditTarget,
   sanitizeUrl,
+  scanJsonDuplicateKeys,
+  scrubFreeTextSecrets,
   scrubText,
   truncateUtf8HeadTail,
   REDACTED,
@@ -163,11 +166,11 @@ export function normalizeContentType(header: string | undefined): string | undef
   const rawEssence = header.split(';')[0].trim()
   if (!rawEssence) return undefined
   const essence = rawEssence.toLowerCase()
-  if (!SAFE_MIME_RE.test(essence)) return 'application/octet-stream'
+  if (!SAFE_MIME_RE.test(essence)) return 'application/x-unknown'
   const slashIdx = rawEssence.indexOf('/')
   const rawSub = slashIdx >= 0 ? rawEssence.slice(slashIdx + 1) : ''
   const [type, subtype] = essence.split('/')
-  if (!STANDARD_MIME_TYPES.has(type)) return 'application/octet-stream'
+  if (!STANDARD_MIME_TYPES.has(type)) return 'application/x-unknown'
   if (isSensitiveValue(rawSub) || isSensitiveValue(subtype) || isDataLikeKey(rawSub) || isDataLikeKey(subtype)) {
     return `${type}/<redacted>`
   }
@@ -176,6 +179,7 @@ export function normalizeContentType(header: string | undefined): string | undef
 
 export function isBinaryContentType(reqType: string | undefined): boolean {
   if (!reqType) return false
+  if (reqType.endsWith('+xml') || reqType.endsWith('+json')) return false
   if (reqType.startsWith('multipart/')) return true
   if (reqType.startsWith('image/') || reqType.startsWith('video/') || reqType.startsWith('audio/') || reqType.startsWith('font/')) return true
   return (
@@ -435,7 +439,6 @@ const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [
 const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>`\\]+/gi
 const INLINE_HEADER_LINE_RE = /(^|[\r\n])([ \t]*(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[ \t]*)([^\r\n]+)/gi
 const INLINE_AUTH_SCHEME_RE = /\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:(?:digest|aws4-hmac-sha256)[ \t]+[^\r\n]+|(?:token|negotiate|ntlm|apikey|api-key)[ \t]+[^\s"'&,;)}\]<>]+)/gi
-const KV_SECRET_RE = /(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]{0,63})([ \t]*[:=][ \t]*)(\[REDACTED\]|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s"'&,;)}\]<>]+)/g
 const UNSTRUCTURED_TOKEN_RE = /(https?:\/\/[^\s"'<>`\\]+)|([A-Za-z0-9+/=_-]{32,})/gi
 const XML_TAG_NAME_RE = /^([A-Za-z_][A-Za-z0-9_.:-]*)/
 
@@ -489,13 +492,10 @@ function scrubLargeTextBounded(s: string, maxScan: number, scrubber: (chunk: str
   }
   const base = s.includes('PRIVATE KEY') ? s.replace(PEM_BLOCK_RE, REDACTED) : s
   if (base.length <= maxScan) return scrubber(base)
-  let headEnd = Math.floor(maxScan * 0.75)
+  let headEnd = maxScan
   const lastHeadCode = base.charCodeAt(headEnd - 1)
   if (lastHeadCode >= 0xd800 && lastHeadCode <= 0xdbff) headEnd--
-  let tailStart = base.length - (maxScan - headEnd)
-  const firstTailCode = base.charCodeAt(tailStart)
-  if (firstTailCode >= 0xdc00 && firstTailCode <= 0xdfff) tailStart++
-  return `${scrubber(base.slice(0, headEnd))}…${scrubber(base.slice(tailStart))}`
+  return `${scrubber(base.slice(0, headEnd))}…`
 }
 
 function scrubPreviewStringCore(s: string): string {
@@ -536,6 +536,14 @@ function scrubPreviewStringLeaf(
         return serialized ? truncateUtf8HeadTail(serialized, leafCap) : REDACTED
       }
     }
+  } else if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') && s.length <= maxScan) {
+    const nested = parseJsonSafe(trimmed)
+    if (nested.ok && typeof nested.value === 'string') {
+      if (depth >= PREVIEW_MAX_DEPTH || state.nodes >= PREVIEW_MAX_NODES) return REDACTED
+      state.nodes++
+      const innerScrubbed = scrubPreviewStringLeaf(nested.value, leafCap, maxScan, depth + 1, state)
+      return truncateUtf8HeadTail(JSON.stringify(innerScrubbed), leafCap)
+    }
   }
   return truncateUtf8HeadTail(scrubLargeTextBounded(s, maxScan, scrubUnstructuredCore), leafCap)
 }
@@ -567,7 +575,7 @@ function scrubJsonForPreview(
   const out = Object.create(null) as Record<string, unknown>
   for (const [rawKey, child] of Object.entries(value as Record<string, unknown>)) {
     if (state.nodes >= PREVIEW_MAX_NODES) break
-    const safeKey = isSensitiveValue(rawKey) || scrubText(rawKey).text !== rawKey ? REDACTED : rawKey
+    const safeKey = isCredentialBearingKey(rawKey) ? REDACTED : rawKey
     const scrubbedVal = isSensitiveKey(rawKey) || isSensitiveContainerKey(rawKey)
       ? REDACTED
       : scrubJsonForPreview(child, leafCap, maxScan, depth + 1, state)
@@ -656,7 +664,7 @@ function scrubJsonLikeSensitiveValues(text: string): string {
           if (typeof parsed === 'string') key = parsed
         } catch {}
       }
-      const keyRedacted = isSensitiveValue(key) || scrubText(key).text !== key
+      const keyRedacted = isCredentialBearingKey(key)
       const valSensitive = isSensitiveKey(key) || isSensitiveContainerKey(key)
       if (keyRedacted || valSensitive) {
         parts.push(text.slice(copyFrom, i))
@@ -723,13 +731,16 @@ function scrubXmlSensitiveTags(text: string): string {
       gt++
     }
     if (gt >= len) break
-    if (text[gt - 1] === '/') {
-      i = gt + 1
-      continue
-    }
+    const isSelfClosing = text[gt - 1] === '/'
     const colon = tagName.lastIndexOf(':')
     const localName = colon >= 0 ? tagName.slice(colon + 1) : tagName
     if (!isSensitiveKey(localName) && !isSensitiveContainerKey(localName)) {
+      i = gt + 1
+      continue
+    }
+    if (isSelfClosing) {
+      parts.push(text.slice(copyFrom, lt), `<${tagName}>${REDACTED}</${tagName}>`)
+      copyFrom = gt + 1
       i = gt + 1
       continue
     }
@@ -782,13 +793,13 @@ function scrubXmlSensitiveTags(text: string): string {
       }
       scan = nextLt + 1
     }
-    parts.push(text.slice(copyFrom, openEnd))
-    parts.push(REDACTED)
+    parts.push(text.slice(copyFrom, lt), `<${tagName}>${REDACTED}`)
     if (closeStart >= 0 && closeEnd >= 0) {
       parts.push(text.slice(closeStart, closeEnd))
       copyFrom = closeEnd
       i = closeEnd
     } else {
+      parts.push(`</${tagName}>`)
       copyFrom = len
       i = len
     }
@@ -798,24 +809,70 @@ function scrubXmlSensitiveTags(text: string): string {
   return parts.join('')
 }
 
+const isHtmlWs = (ch: string): boolean => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v' || /\s/.test(ch)
+
+function findAsciiInputTagOpen(text: string, from: number): number {
+  const len = text.length
+  const target = 'input'
+  let pos = from
+  while (pos < len) {
+    const lt = text.indexOf('<', pos)
+    if (lt < 0 || lt + 6 > len) return -1
+    let ok = true
+    for (let k = 0; k < 5; k++) {
+      const c = text.charCodeAt(lt + 1 + k)
+      const lowerC = c >= 65 && c <= 90 ? c + 32 : c
+      if (lowerC !== target.charCodeAt(k)) { ok = false; break }
+    }
+    if (ok) {
+      const afterName = lt + 6
+      if (afterName >= len || isHtmlWs(text[afterName]) || text[afterName] === '/' || text[afterName] === '>') {
+        return lt
+      }
+    }
+    pos = lt + 1
+  }
+  return -1
+}
+
+function decodeHtmlAttrValue(val: string): { decoded: string; hasUnresolvedEntity: boolean } {
+  if (!val.includes('&')) return { decoded: val, hasUnresolvedEntity: false }
+  let hasUnresolvedEntity = false
+  const decoded = val.replace(/&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([A-Za-z][A-Za-z0-9]{1,16}));?/g, (m, hex?: string, dec?: string, named?: string) => {
+    if (hex) {
+      const cp = Number.parseInt(hex, 16)
+      if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp)
+      hasUnresolvedEntity = true
+      return m
+    }
+    if (dec) {
+      const cp = Number.parseInt(dec, 10)
+      if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp)
+      hasUnresolvedEntity = true
+      return m
+    }
+    const n = (named ?? '').toLowerCase()
+    if (n === 'amp') return '&'
+    if (n === 'quot') return '"'
+    if (n === 'apos') return "'"
+    if (n === 'lt') return '<'
+    if (n === 'gt') return '>'
+    hasUnresolvedEntity = true
+    return m
+  })
+  return { decoded, hasUnresolvedEntity }
+}
+
 function scrubHtmlInputValues(text: string): string {
   if (!text.includes('<')) return text
-  const lower = text.toLowerCase()
   const len = text.length
   const parts: string[] = []
   let copyFrom = 0
   let i = 0
   while (i < len) {
-    const idx = lower.indexOf('<input', i)
+    const idx = findAsciiInputTagOpen(text, i)
     if (idx < 0) break
     const afterName = idx + 6
-    if (afterName < len) {
-      const ch = lower.charCodeAt(afterName)
-      if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0a && ch !== 0x0d && ch !== 0x2f && ch !== 0x3e) {
-        i = afterName
-        continue
-      }
-    }
     let gt = afterName
     let quote = ''
     while (gt < len) {
@@ -837,15 +894,16 @@ function scrubHtmlInputValues(text: string): string {
     const attrs: Array<{ name: string; val: string; rawStart: number; rawEnd: number; quote: string }> = []
     let p = afterName
     while (p < gt) {
-      while (p < gt && (text[p] === ' ' || text[p] === '\t' || text[p] === '\r' || text[p] === '\n' || text[p] === '/')) p++
+      const iterStart = p
+      while (p < gt && (isHtmlWs(text[p]) || text[p] === '/')) p++
       if (p >= gt) break
       const nameStart = p
-      while (p < gt && !/[\s=/>]/.test(text[p])) p++
+      while (p < gt && !isHtmlWs(text[p]) && text[p] !== '=' && text[p] !== '/' && text[p] !== '>') p++
       const attrName = text.slice(nameStart, p).toLowerCase()
-      while (p < gt && (text[p] === ' ' || text[p] === '\t' || text[p] === '\r' || text[p] === '\n')) p++
+      while (p < gt && isHtmlWs(text[p])) p++
       if (p < gt && text[p] === '=') {
         p++
-        while (p < gt && (text[p] === ' ' || text[p] === '\t' || text[p] === '\r' || text[p] === '\n')) p++
+        while (p < gt && isHtmlWs(text[p])) p++
         if (p < gt && (text[p] === '"' || text[p] === "'")) {
           const q = text[p]
           const valStart = p + 1
@@ -856,7 +914,7 @@ function scrubHtmlInputValues(text: string): string {
           attrs.push({ name: attrName, val: text.slice(valStart, valEnd), rawStart: valStart, rawEnd: valEnd, quote: q })
         } else {
           const valStart = p
-          while (p < gt && !/[\s>]/.test(text[p])) p++
+          while (p < gt && !isHtmlWs(text[p]) && text[p] !== '>') p++
           let valEnd = p
           if (valEnd > valStart && valEnd === gt && text[valEnd - 1] === '/') valEnd--
           attrs.push({ name: attrName, val: text.slice(valStart, valEnd), rawStart: valStart, rawEnd: valEnd, quote: '' })
@@ -864,17 +922,22 @@ function scrubHtmlInputValues(text: string): string {
       } else if (attrName) {
         attrs.push({ name: attrName, val: '', rawStart: p, rawEnd: p, quote: '' })
       }
+      if (p <= iterStart) p = iterStart + 1
     }
     const isSensitiveInput = attrs.some(a => {
+      const { decoded, hasUnresolvedEntity } = decodeHtmlAttrValue(a.val)
       if (a.name === 'type') {
-        const t = a.val.trim().toLowerCase()
+        if (hasUnresolvedEntity) return true
+        const t = decoded.trim().toLowerCase()
         return t === 'password' || t === 'hidden'
       }
       if (a.name === 'name' || a.name === 'id') {
-        return isSensitiveKey(a.val) || isSensitiveContainerKey(a.val)
+        if (hasUnresolvedEntity) return true
+        return isSensitiveKey(decoded) || isSensitiveContainerKey(decoded)
       }
       if (a.name === 'autocomplete') {
-        const ac = a.val.toLowerCase()
+        if (hasUnresolvedEntity) return true
+        const ac = decoded.toLowerCase()
         return ac.includes('password') || ac.includes('one-time-code') || ac.includes('cc-')
       }
       return false
@@ -899,13 +962,7 @@ function scrubUnstructuredCore(text: string): string {
   out = scrubHtmlInputValues(out)
   out = scrubJsonLikeSensitiveValues(out)
   out = scrubXmlSensitiveTags(out)
-  out = out.replace(KV_SECRET_RE, (m, key: string, sep: string, val: string) => {
-    if (!isSensitiveKey(key) && !isSensitiveContainerKey(key)) return m
-    if (val === REDACTED || val === `"${REDACTED}"` || val === `'${REDACTED}'`) return m
-    if (val.startsWith('"')) return `${key}${sep}"${REDACTED}"`
-    if (val.startsWith("'")) return `${key}${sep}'${REDACTED}'`
-    return `${key}${sep}${REDACTED}`
-  })
+  out = scrubFreeTextSecrets(out)
   out = out.replace(UNSTRUCTURED_TOKEN_RE, (m, url: string | undefined, tok: string | undefined) => {
     if (url) return m
     if (!tok || tok.startsWith('/')) return m
@@ -1035,13 +1092,21 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
 
   const decodedPathInfo = decodePathSegmentsStrict(input.url.pathname)
   if (input.isWrite && decodedPathInfo.invalidEncoding) {
-    const dupKeys = Boolean(input.rawDupKeys)
+    const rawBuf = input.decodedBuf ?? Buffer.alloc(0)
+    const ct = normalizeContentType(input.reqType)
+    const body = !input.decodeError && rawBuf.length > 0
+      ? prepareExtractBody(rawBuf, ct, input.bodyComplete)
+      : emptyPreparedBody()
+    let dupKeys = Boolean(input.rawDupKeys || body.dupKeys)
+    if (!dupKeys && !input.decodeError && body.decodedText && (ct === 'application/json' || ct?.endsWith('+json') || hasJsonOrIndeterminatePrefix(rawBuf))) {
+      dupKeys = scanJsonDuplicateKeys(body.decodedText)
+    }
     const decodeStatus: Completeness['decode'] = input.decodeError
       ? 'error'
-      : input.decodedBuf?.length
+      : rawBuf.length
         ? (input.bodyComplete ? 'complete' : 'truncated')
         : 'none'
-    const ambReasons = [...reasons, 'ambiguous-path-encoding']
+    const ambReasons = [...reasons, ...body.reasons.filter(r => !reasons.includes(r)), 'ambiguous-path-encoding']
     if (input.decodeError && !ambReasons.includes('decode-error')) ambReasons.push('decode-error')
     if (dupKeys && !ambReasons.includes('dupKeys')) ambReasons.push('dupKeys')
     return {

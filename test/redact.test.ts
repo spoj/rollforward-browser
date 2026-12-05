@@ -314,12 +314,37 @@ test('SecretVault touching an older LRU token in a full vault triggers 0 recompi
 
 test('shared redactor catches JSESSIONID, __REQUESTDIGEST, matrix jsessionid, delimiter-prefixed JWTs, u!, and Bearer ~', () => {
   assert.equal(isSensitiveKey('JSESSIONID'), true)
+  assert.equal(isSensitiveKey('JsessionId'), true)
   assert.equal(isSensitiveKey('__REQUESTDIGEST'), true)
   assert.equal(sanitizeUrl('https://portal.test/app/login;jsessionid=SESS1234').path, '/app/login;jsessionid=[REDACTED]')
-  assert.equal(redactAuditTarget('/app/login%3Bjsessionid%3DSESS1234'), '/app/login;jsessionid=[REDACTED]')
+  assert.equal(redactAuditTarget('/app/login%3Bjsessionid%3DSESS1234'), '/app/login%3Bjsessionid=[REDACTED]')
+  assert.equal(redactAuditTarget('/app/login%3BJsessionId=SESS1234'), '/app/login%3BJsessionId=[REDACTED]')
+  // Benign encoded semicolons stay distinct from literal semicolons
+  assert.equal(sanitizeUrl('https://portal.test/docs/a%3Bb').path, '/docs/a%3Bb')
+  assert.equal(sanitizeUrl('https://portal.test/docs/a;b').path, '/docs/a;b')
   const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
   assert.equal(sanitizeUrl(`https://portal.test/doc-${jwt}`).url.includes('dozjgNry'), false)
   assert.equal(sanitizeUrl(`https://portal.test/doc_${jwt}`).url.includes('dozjgNry'), false)
+  // Whitespace-formatted and short-claims valid compact JWS tokens are also scrubbed
+  const wsClaims = Buffer.from(JSON.stringify({ sub: 'example' }, null, 2)).toString('base64url')
+  const shortClaims = Buffer.from(JSON.stringify({ i: 1 })).toString('base64url')
+  const hdr = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+  const wsJwt = `${hdr}.${wsClaims}.SigPartExample12345`
+  const shortJwt = `${hdr}.${shortClaims}.SigPartExample12345`
+  assert.equal(scrubText(wsJwt).text, '[REDACTED]')
+  assert.equal(scrubText(shortJwt).text, '[REDACTED]')
+  assert.equal(redactAuditTarget(`/p/${wsJwt}`).includes('SigPartExample'), false)
+  assert.equal(redactAuditTarget(`/p/${shortJwt}`).includes('SigPartExample'), false)
+  // Structured JSON credentials in query values and JSON member names
+  const qJson = encodeURIComponent(JSON.stringify({ password: 'QueryJsonPw42', keep: 1 }))
+  assert.equal(redactAuditTarget(`/api?context=${qJson}`).includes('QueryJsonPw42'), false)
+  const shape = buildBodyShape({ '/doc?token=KeyTokenSecret42': 1, password: 'ok' })
+  assert.equal(JSON.stringify(shape).includes('KeyTokenSecret42'), false)
+  assert.equal(shape['<key>'], 'number')
+  assert.equal(shape['password'], 'string')
+  // Ordinary prose containing "Basic plan" is preserved while real Basic base64 creds are scrubbed
+  assert.equal(scrubText('Upgrade to Basic plan or Basic account').text, 'Upgrade to Basic plan or Basic account')
+  assert.equal(scrubText('Basic dXNlcjpwYXNz').text, '[REDACTED]')
   const shareTok = 'u!' + Buffer.from('https://share.test/doc?sig=AbCdEfGhIjKlMnOpQrStUvWxYz').toString('base64url')
   assert.equal(redactAuditTarget(`/api/open?share=${shareTok}`).includes(shareTok), false)
   assert.equal(scrubText('Authorization: Bearer abc~syntheticExample').text.includes('syntheticExample'), false)
