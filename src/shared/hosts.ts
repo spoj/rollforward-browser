@@ -28,7 +28,8 @@ export function normalizeHostname(raw: string, opts?: { asciiOnly?: boolean }): 
   if (raw.startsWith('[') || raw.endsWith(']')) {
     if (!raw.startsWith('[') || !raw.endsWith(']')) return null;
     const inner = raw.slice(1, -1).toLowerCase();
-    return isIP(inner) === 6 ? `[${inner}]` : null;
+    if (isIP(inner) !== 6) return null;
+    return URL.parse(`http://[${inner}]/`)?.hostname ?? null;
   }
 
   if (raw.startsWith('.') || raw.includes('..')) return null;

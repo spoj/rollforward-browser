@@ -51,6 +51,8 @@ test('shared/hosts: normalization, punycode, trailing dots, wildcard, and disall
   assert.equal(normalizeHostname('bücher.example', { asciiOnly: true }), null)
   assert.equal(normalizeHostname('xn--bcher-kva.example', { asciiOnly: true }), 'xn--bcher-kva.example')
   assert.equal(normalizeHostname('[::1]'), '[::1]')
+  assert.equal(normalizeHostname('[2001:0db8:0000:0000::1]'), '[2001:db8::1]')
+  assert.equal(normalizeHostname('[::ffff:203.0.113.1]'), '[::ffff:cb00:7101]')
   assert.equal(normalizeHostname('10.0.0.1'), '10.0.0.1')
 
   assert.equal(isValidDisallowRule('outlook.office.com'), true)
