@@ -4,9 +4,11 @@ import crypto from 'node:crypto'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import { chromium } from 'playwright-core'
+import { MAX_DISALLOW_RULES } from '../src/shared/hosts.ts'
 import { startPortal } from './portal.ts'
 
 const port = 8801
@@ -65,18 +67,116 @@ const leftovers = () =>
   execFileSync('podman', ['ps', '-a', '-q', '--filter', `label=rollforward-browser=${port}`]).toString().trim() +
   fs.readdirSync(`${os.tmpdir()}/rollforward-browser-${port}`).join(' ')
 
-test('GET /capabilities advertises v0.4.0 with ceiling, POST /sessions validates auditV2 and ceiling fields, and rejects dropped semantic+samples projection', async () => {
+test('GET /capabilities advertises v0.4.0 with ceiling + sessionsV4, and POST /sessions + POST /v4/sessions validate auditV2 and ceiling fields', async () => {
   const cap = await api('GET', '/capabilities')
-  assert.deepEqual(cap.body, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true })
+  assert.deepEqual(cap.body, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true })
   assert.equal(cap.status, 200)
 
-  assert.equal((await api('POST', '/sessions', { site, auditV2: { v: 99 } })).status, 400)
-  assert.equal((await api('POST', '/sessions', { site, auditV2: { v: 2, projection: 'semantic+samples' } })).status, 400)
-  assert.equal((await api('POST', '/sessions', { site: { ...site, disallow: ['bücher.example'] } })).status, 400)
-  assert.equal((await api('POST', '/sessions', { site: { ...site, disallow: ['10.0.0.1'] } })).status, 400)
-  assert.equal((await api('POST', '/sessions', { site: { ...site, hardExcept: ['bad host'] } })).status, 400)
-  assert.equal((await api('POST', '/sessions', { site: { ...site, httpsOnlyExternal: 'yes' } })).status, 400)
-  assert.equal((await api('POST', '/sessions', { site: { ...site, siteName: '' } })).status, 400)
+  const tooManyDisallow = Array.from({ length: MAX_DISALLOW_RULES + 1 }, (_, i) => `r${i}.example.test`)
+  for (const endpoint of ['/sessions', '/v4/sessions']) {
+    assert.equal((await api('POST', endpoint, { site, auditV2: { v: 99 } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site, auditV2: { v: 2, projection: 'semantic+samples' } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: ['bücher.example'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: ['10.0.0.1'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: ['!portal.example.test/docs'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: ['portal.example.test?q=1'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: ['portal.example.test#frag'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: ['portal.example.test%2f'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, disallow: tooManyDisallow } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, hardExcept: ['bad host'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, hardExcept: ['a..b.test'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, hardExcept: ['*.10.0.0.1'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, hardExcept: ['!portal.test'] } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, httpsOnlyExternal: 'yes' } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, siteName: '' } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, siteName: 'a'.repeat(257) } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, siteName: 'bad\nname' } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, siteName: 'bad\rname' } })).status, 400)
+    assert.equal((await api('POST', endpoint, { site: { ...site, siteName: 'bad\x00name' } })).status, 400)
+  }
+
+  // S1-09: POST /v4/sessions enforces strict hostname grammar at admission
+  assert.equal((await api('POST', '/v4/sessions', { site: { hosts: ['portal-.example.test'] } })).status, 400)
+  assert.equal((await api('POST', '/v4/sessions', { site: { hosts: ['portal.localhost'], except: ['a..b.test'] } })).status, 400)
+})
+
+test('S1-01, S1-07, S1-09, S1-14: POST /v4/sessions enforces ceiling + 256-char siteName + hardExcept *.test, while legacy POST /sessions preserves Step-1 hostname compat', async t => {
+  // Tiny HTTP upstream + CONNECT proxy so legacy portal-.example.test reaches 200 end-to-end
+  const upstream = http.createServer((_req, res) =>
+    res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><p>legacy-ok</p>'),
+  )
+  upstream.listen(0, '127.0.0.1')
+  await once(upstream, 'listening')
+  const upPort = (upstream.address() as net.AddressInfo).port
+  t.after(() => upstream.close())
+
+  const viaProxy = http.createServer((_req, res) => res.writeHead(405).end())
+  viaProxy.on('connect', (_req, sock, head) => {
+    const up = net.connect(upPort, '127.0.0.1', () => {
+      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head.length) up.write(head)
+      sock.pipe(up).pipe(sock)
+    })
+    up.on('error', () => sock.destroy())
+    sock.on('error', () => up.destroy())
+  })
+  viaProxy.listen(0, '127.0.0.1')
+  await once(viaProxy, 'listening')
+  const viaPort = (viaProxy.address() as net.AddressInfo).port
+  t.after(() => viaProxy.close())
+
+  // 1) POST /v4/sessions with 256-char vpn: siteName, hardExcept: ['*.test'], disallow, httpsOnlyExternal
+  const longSiteName = `vpn:${'a'.repeat(252)}`
+  assert.equal(longSiteName.length, 256)
+  const v4 = await api('POST', '/v4/sessions', {
+    site: {
+      hosts: ['portal.localhost', 'other.localhost', 'portal.test'],
+      internalHosts: ['portal.localhost'],
+      hardExcept: ['*.test'],
+      disallow: ['other.localhost'],
+      httpsOnlyExternal: true,
+      siteName: longSiteName,
+      start_url: site.start_url,
+    },
+  })
+  assert.equal(v4.status, 201, `expected /v4/sessions 201, got ${v4.status}: ${JSON.stringify(v4.body)}`)
+  const v4Id = v4.body.id
+
+  // PUT /hosts on a /v4/sessions session enforces strict host grammar
+  assert.equal((await api('PUT', `/sessions/${v4Id}/hosts`, { hosts: ['portal-.example.test'] })).status, 400)
+
+  const v4Browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${v4.body.cdp}`, { headers: auth() })
+  const v4Page = v4Browser.contexts()[0].pages()[0]
+  assert.equal((await v4Page.goto(`${site.start_url}login`))!.status(), 200)
+  const blockedDisallowed = await v4Page.goto(`https://other.localhost:${portal.port()}/`)
+  assert.equal(blockedDisallowed!.status(), 403)
+  assert.match(await v4Page.textContent('body') ?? '', /disallowed by policy/)
+  const blockedHard = await v4Page.goto('https://portal.test/')
+  assert.equal(blockedHard!.status(), 403)
+  assert.match(await v4Page.textContent('body') ?? '', /host not on the list/)
+  await v4Browser.close()
+
+  const v4Log = (await api('GET', `/sessions/${v4Id}/log?after=0&limit=500`)).body.entries as any[]
+  assert.ok(v4Log.length > 0)
+  assert.ok(v4Log.every(e => e.rec || e.target?.site === longSiteName), '256-char siteName propagates to v2 log')
+  await api('DELETE', `/sessions/${v4Id}?sealed=1`)
+
+  // 2) Legacy POST /sessions without ceiling fields preserves v0.3.8 permissive hostname matching for portal-.example.test
+  const legacy = await api('POST', '/sessions', {
+    site: {
+      hosts: ['portal-.example.test'],
+      via: { url: `http://127.0.0.1:${viaPort}`, token: 'legacy-tok', hosts: ['portal-.example.test'] },
+    },
+  })
+  assert.equal(legacy.status, 201)
+  const legBrowser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${legacy.body.cdp}`, { headers: auth() })
+  const legPage = legBrowser.contexts()[0].pages()[0]
+  const legRes = await legPage.goto('http://portal-.example.test/')
+  assert.equal(legRes!.status(), 200, 'Step-1 legacy POST /sessions must not reject portal-.example.test with 403 malformed request')
+  assert.match(await legPage.textContent('body') ?? '', /legacy-ok/)
+  await legBrowser.close()
+  await api('DELETE', `/sessions/${legacy.body.id}?sealed=1`)
+  assert.equal(leftovers(), '')
 })
 
 test('audit: true without auditV2 opens a v2 session with shots enabled (RF v0.11.0 compat bridge)', async () => {

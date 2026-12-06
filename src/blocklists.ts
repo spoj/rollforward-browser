@@ -79,10 +79,11 @@ export function loadBlocklists(opts?: LoadBlocklistsOptions): Promise<void> {
   return run
 }
 
-export const isBlocked = (host: string) => {
+export const isBlocked = (host: string, opts?: { strict?: boolean }) => {
   if (!blocklist) return true
   const norm = normalizeHostname(host)
-  if (!norm) return true
-  const parts = norm.split('.')
+  const effective = norm ?? (opts?.strict === false ? host.toLowerCase().replace(/\.$/, '') : null)
+  if (!effective) return true
+  const parts = effective.split('.')
   return parts.some((_, i) => blocklist!.has(parts.slice(i).join('.')))
 }

@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RF_DIR="${1:-$REPO_ROOT/../rollforward}"
 SRC_DIR="$RF_DIR/src/shared"
 DST_DIR="$REPO_ROOT/src/shared"
-FILES=(classify.ts redact.ts)
+FILES=(classify.ts hosts.ts redact.ts)
 
 for f in "${FILES[@]}"; do
   if [[ ! -f "$SRC_DIR/$f" ]]; then

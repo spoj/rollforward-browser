@@ -6,8 +6,13 @@ import os from 'node:os'
 import { domainToASCII } from 'node:url'
 import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
-import { ByteBudget, type AuditV2Config, type V2Entry } from './proxy.ts'
-import { isValidDisallowRule } from './shared/hosts.ts'
+import { ByteBudget, type AuditV2Config, type Site, type V2Entry } from './proxy.ts'
+import {
+  MAX_DISALLOW_RULES,
+  isValidDisallowRule,
+  normalizeHostname,
+  validateHardExceptPattern,
+} from './shared/hosts.ts'
 
 const VERSION = '0.4.0'
 const port = Number(process.env.BROWSER_PORT ?? 8797)
@@ -122,9 +127,13 @@ const parseJson = (buf: Buffer) => {
     throw fail(400, 'invalid json')
   }
 }
-const names = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^(\*\.)?[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
-const exactNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
+const legacyNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^(\*\.)?[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
+const legacyExactNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
+const strictHostPatterns = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && validateHardExceptPattern(h, { asciiOnly: true }))
+const strictExactHosts = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && normalizeHostname(h, { asciiOnly: true }) !== null)
 const disallowRules = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && isValidDisallowRule(h, { asciiOnly: true }))
+const isValidSiteName = (v: unknown): v is string =>
+  typeof v === 'string' && v.trim().length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v)
 
 const deleteSession = (s: Session) => {
   enter(s, 'reaping')
@@ -206,17 +215,43 @@ function validateStorageState(raw: unknown): void {
 }
 
 // A site's lists and headers are checked here, as one that the proxy can't use would end the service, every client's sessions with it.
-async function open(spec: any, client: typeof clients[number]) {
+async function open(spec: any, client: typeof clients[number], opts?: { v4?: boolean }) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw fail(400, 'request body must be an object')
   validateStorageState(spec.state)
   const { site } = spec
-  if (!site || !names(site.hosts) || !names(site.except ?? []) || !names(site.hardExcept ?? []) || site.via && !names(site.via.hosts)) throw fail(400, 'hosts, except, hardExcept and via.hosts: names such as sso.example.com, or *.example.com for any under it')
-  if (site.disallow !== undefined && !disallowRules(site.disallow)) throw fail(400, 'disallow: ASCII host patterns such as example.com, *.example.com, or !allow.example.com')
+  if (!site || typeof site !== 'object' || Array.isArray(site)) {
+    throw fail(400, 'hosts, except, hardExcept and via.hosts: names such as sso.example.com, or *.example.com for any under it')
+  }
+  const strictCeiling = Boolean(
+    opts?.v4 ||
+      site.disallow !== undefined ||
+      site.hardExcept !== undefined ||
+      site.httpsOnlyExternal !== undefined,
+  )
+  const checkHostList = strictCeiling ? strictHostPatterns : legacyNames
+  const checkExactList = strictCeiling ? strictExactHosts : legacyExactNames
+  if (
+    !checkHostList(site.hosts) ||
+    !checkHostList(site.except ?? []) ||
+    (site.hardExcept !== undefined && !strictHostPatterns(site.hardExcept)) ||
+    (site.via && !checkHostList(site.via.hosts))
+  ) {
+    throw fail(400, 'hosts, except, hardExcept and via.hosts: names such as sso.example.com, or *.example.com for any under it')
+  }
+  if (site.disallow !== undefined) {
+    if (!Array.isArray(site.disallow)) throw fail(400, 'disallow: ASCII host patterns such as example.com, *.example.com, or !allow.example.com')
+    if (site.disallow.length > MAX_DISALLOW_RULES) throw fail(400, `disallow: at most ${MAX_DISALLOW_RULES} rules`)
+    if (!disallowRules(site.disallow)) throw fail(400, 'disallow: ASCII host patterns such as example.com, *.example.com, or !allow.example.com')
+  }
   if (site.httpsOnlyExternal !== undefined && typeof site.httpsOnlyExternal !== 'boolean') throw fail(400, 'httpsOnlyExternal: boolean')
-  if (site.siteName !== undefined && (typeof site.siteName !== 'string' || !site.siteName.trim() || site.siteName.length > 128)) throw fail(400, 'siteName: non-empty string up to 128 chars')
+  if (site.siteName !== undefined && !isValidSiteName(site.siteName)) throw fail(400, 'siteName: non-empty string up to 256 chars without control characters')
   const rawInternal = spec.internalHosts ?? site.internalHosts
-  if (rawInternal !== undefined && !exactNames(rawInternal)) throw fail(400, 'internalHosts: exact hostnames without wildcards')
-  const siteCfg = rawInternal !== undefined ? { ...site, internalHosts: rawInternal } : site
+  if (rawInternal !== undefined && !checkExactList(rawInternal)) throw fail(400, 'internalHosts: exact hostnames without wildcards')
+  const siteCfg: Site = {
+    ...site,
+    ...(rawInternal !== undefined ? { internalHosts: rawInternal } : {}),
+    strictHosts: strictCeiling,
+  }
   const auditV2 = validateAuditV2(spec.auditV2)
   try {
     for (const [name, value] of Object.entries({ ...siteCfg.headers, ...siteCfg.via && { 'proxy-authorization': `Bearer ${siteCfg.via.token}` } })) {
@@ -284,19 +319,19 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (!url) throw fail(400, 'invalid url')
   const { pathname, searchParams } = url
   if (pathname === '/capabilities' && req.method === 'GET') {
-    return json(res, 200, { version: VERSION, auditV2: 2, seal: true, activity: true, ceiling: true })
+    return json(res, 200, { version: VERSION, auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true })
   }
   if (pathname === '/blocked' && req.method === 'GET') {
     if (!blocklist) throw fail(503, 'blocklists not loaded yet')
-    return json(res, 200, Object.fromEntries(searchParams.getAll('host').map(host => [host, isBlocked(domainToASCII(host))])))
+    return json(res, 200, Object.fromEntries(searchParams.getAll('host').map(host => [host, isBlocked(domainToASCII(host), { strict: false })])))
   }
   const now = performance.now()
   if (pathname === '/drained' && req.method === 'GET') {
     return json(res, isDrained(now) ? 200 : 503, { open: sessions.size })
   }
-  if (pathname === '/sessions' && req.method === 'POST') {
+  if ((pathname === '/sessions' || pathname === '/v4/sessions') && req.method === 'POST') {
     if (isDraining(now)) throw fail(503, 'updating: try again in a few minutes')
-    return json(res, 201, await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client))
+    return json(res, 201, await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client, { v4: pathname === '/v4/sessions' }))
   }
   if (pathname === '/sessions' && req.method === 'GET') {
     if (ready) throw fail(503, 'startup cleanup in progress')
@@ -353,7 +388,8 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (rest === '/page' && req.method === 'GET') return json(res, 200, await s.page())
   if (rest === '/hosts' && req.method === 'PUT') {
     const { hosts } = parseJson(await body(req, MAX_JSON_BODY_BYTES))
-    if (!names(hosts)) throw fail(400, 'hosts: names such as sso.example.com, or *.example.com for any under it')
+    const validHosts = s.site.strictHosts ? strictHostPatterns(hosts) : legacyNames(hosts)
+    if (!validHosts) throw fail(400, 'hosts: names such as sso.example.com, or *.example.com for any under it')
     s.site.hosts = hosts
     return json(res, 200, { hosts })
   }

@@ -1,6 +1,8 @@
 import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
 
+export const MAX_DISALLOW_RULES = 2000;
+
 export type ParsedHostPattern = {
   raw: string;
   negated: boolean;
@@ -11,18 +13,28 @@ export type ParsedHostPattern = {
   canonical: string;
 };
 
+export type CompiledDisallowRules = {
+  empty: boolean;
+  exactDeny: ReadonlySet<string>;
+  exactAllow: ReadonlySet<string>;
+  wildcardDeny: ReadonlySet<string>;
+  wildcardAllow: ReadonlySet<string>;
+};
+
 const LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 const ASCII_RE = /^[\x21-\x7e]+$/;
+const FORBIDDEN_HOST_CHAR_RE = /[\s\x00-\x1f\x7f/?#@\\%]/;
 
 /**
  * Normalize a hostname or IP literal for deterministic host/ceiling matching.
- * - Rejects whitespace, empty strings, leading dots, consecutive dots (`..`), or multiple trailing dots.
+ * - Rejects whitespace, control characters, URL delimiters (`/`, `?`, `#`, `@`, `\`), `%`,
+ *   empty strings, leading dots, consecutive dots (`..`), or multiple trailing dots.
  * - Strips at most one trailing dot (FQDN form).
  * - Preserves valid IPv4 and bracketed IPv6 literals.
  * - Converts IDN domains to lowercase ASCII punycode unless `asciiOnly` is true (wire validation).
  */
 export function normalizeHostname(raw: string, opts?: { asciiOnly?: boolean }): string | null {
-  if (typeof raw !== 'string' || !raw || /\s/.test(raw)) return null;
+  if (typeof raw !== 'string' || !raw || FORBIDDEN_HOST_CHAR_RE.test(raw)) return null;
   if (opts?.asciiOnly && !ASCII_RE.test(raw)) return null;
 
   if (raw.startsWith('[') || raw.endsWith(']')) {
@@ -54,9 +66,15 @@ export function normalizeHostname(raw: string, opts?: { asciiOnly?: boolean }): 
  */
 export function parseHostPattern(
   raw: string,
-  opts?: { allowNegated?: boolean; allowIp?: boolean; asciiOnly?: boolean; requireDot?: boolean },
+  opts?: {
+    allowNegated?: boolean;
+    allowIp?: boolean;
+    asciiOnly?: boolean;
+    requireDot?: boolean;
+    allowSingleLabelWildcard?: boolean;
+  },
 ): ParsedHostPattern | null {
-  if (typeof raw !== 'string' || !raw || /\s/.test(raw)) return null;
+  if (typeof raw !== 'string' || !raw || FORBIDDEN_HOST_CHAR_RE.test(raw)) return null;
   let rest = raw;
   let negated = false;
   if (rest.startsWith('!')) {
@@ -80,7 +98,7 @@ export function parseHostPattern(
 
   const isIpLiteral = base.startsWith('[') || isIP(base) !== 0;
   if (wildcard) {
-    if (isIpLiteral || !base.includes('.')) return null;
+    if (isIpLiteral || (!opts?.allowSingleLabelWildcard && !base.includes('.'))) return null;
   } else {
     if (isIpLiteral && !opts?.allowIp) return null;
     if (!isIpLiteral && opts?.requireDot && !base.includes('.')) return null;
@@ -108,23 +126,35 @@ export function isValidDisallowRule(raw: string, opts?: { asciiOnly?: boolean })
   }) !== null;
 }
 
-export function isValidBrowserHostPattern(raw: string, opts?: { asciiOnly?: boolean }): boolean {
+export function parseHardExceptPattern(raw: string, opts?: { asciiOnly?: boolean }): ParsedHostPattern | null {
   return parseHostPattern(raw, {
     allowNegated: false,
     allowIp: true,
     asciiOnly: opts?.asciiOnly,
-  }) !== null;
+    allowSingleLabelWildcard: true,
+  });
+}
+
+export function validateHardExceptPattern(raw: string, opts?: { asciiOnly?: boolean }): boolean {
+  return parseHardExceptPattern(raw, opts) !== null;
+}
+
+export function isValidBrowserHostPattern(raw: string, opts?: { asciiOnly?: boolean }): boolean {
+  return parseHardExceptPattern(raw, opts) !== null;
 }
 
 export function matchesParsedPattern(p: ParsedHostPattern, normalizedHost: string): boolean {
-  if (p.wildcard) return normalizedHost.endsWith(`.${p.base}`);
+  if (p.wildcard) {
+    if (normalizedHost.startsWith('[') || isIP(normalizedHost) !== 0) return false;
+    return normalizedHost.endsWith(`.${p.base}`);
+  }
   return normalizedHost === p.base;
 }
 
 export function matchesHostPattern(pattern: string, rawHost: string): boolean {
   const host = normalizeHostname(rawHost);
   if (!host) return false;
-  const parsed = parseHostPattern(pattern, { allowNegated: false, allowIp: true });
+  const parsed = parseHardExceptPattern(pattern);
   return parsed ? matchesParsedPattern(parsed, host) : false;
 }
 
@@ -133,11 +163,78 @@ export function matchesAnyHost(patterns: readonly string[], rawHost: string): bo
   const host = normalizeHostname(rawHost);
   if (!host) return false;
   for (const pat of patterns) {
-    const parsed = parseHostPattern(pat, { allowNegated: false, allowIp: true });
+    const parsed = parseHardExceptPattern(pat);
     if (parsed && matchesParsedPattern(parsed, host)) return true;
   }
   return false;
 }
+
+export function hostMatchesHardExcept(rawHost: string, patterns: readonly string[]): boolean {
+  return matchesAnyHost(patterns, rawHost);
+}
+
+/**
+ * Compile deployment disallow rules once into exact and wildcard lookup sets so per-request
+ * evaluation runs in O(labels) while preserving longest-suffix specificity and deny-on-tie.
+ */
+export function compileDisallowRules(rules: readonly string[]): CompiledDisallowRules {
+  const exactDeny = new Set<string>();
+  const exactAllow = new Set<string>();
+  const wildcardDeny = new Set<string>();
+  const wildcardAllow = new Set<string>();
+
+  for (const rule of rules) {
+    const parsed = parseHostPattern(rule, { allowNegated: true, allowIp: false, requireDot: true });
+    if (!parsed) continue;
+    if (parsed.wildcard) {
+      if (parsed.negated) wildcardAllow.add(parsed.base);
+      else wildcardDeny.add(parsed.base);
+    } else {
+      if (parsed.negated) exactAllow.add(parsed.base);
+      else exactDeny.add(parsed.base);
+    }
+  }
+
+  return {
+    empty: rules.length === 0,
+    exactDeny,
+    exactAllow,
+    wildcardDeny,
+    wildcardAllow,
+  };
+}
+
+/**
+ * Evaluate pre-compiled deployment disallow rules against a hostname in O(labels).
+ * Precedence:
+ * - Exact match (`score = labels * 2 + 1`) beats every wildcard match (`<= (labels - 1) * 2`).
+ * - Longest matching parent wildcard suffix wins.
+ * - On an exact specificity tie between allow (`!`) and deny, deny wins (fail closed).
+ * - Invalid/malformed hostnames fail closed (`true`) when rules are non-empty.
+ */
+export function isHostDisallowedCompiled(rawHost: string, compiled: CompiledDisallowRules): boolean {
+  if (compiled.empty) return false;
+  const host = normalizeHostname(rawHost);
+  if (!host) return true;
+
+  if (compiled.exactDeny.has(host)) return true;
+  if (compiled.exactAllow.has(host)) return false;
+
+  if (host.startsWith('[') || isIP(host) !== 0) return false;
+
+  let dot = host.indexOf('.');
+  while (dot !== -1) {
+    const suffix = host.slice(dot + 1);
+    if (!suffix.includes('.')) break;
+    if (compiled.wildcardDeny.has(suffix)) return true;
+    if (compiled.wildcardAllow.has(suffix)) return false;
+    dot = host.indexOf('.', dot + 1);
+  }
+
+  return false;
+}
+
+const compiledDisallowCache = new WeakMap<readonly string[], CompiledDisallowRules>();
 
 /**
  * Evaluate deployment disallow rules against a hostname.
@@ -148,22 +245,19 @@ export function matchesAnyHost(patterns: readonly string[], rawHost: string): bo
  */
 export function isDisallowedHost(rules: readonly string[], rawHost: string): boolean {
   if (!rules.length) return false;
-  const host = normalizeHostname(rawHost);
-  if (!host) return true;
-
-  let bestScore = -1;
-  let bestDeny = false;
-  for (const rule of rules) {
-    const parsed = parseHostPattern(rule, { allowNegated: true, allowIp: false });
-    if (!parsed || !matchesParsedPattern(parsed, host)) continue;
-    if (parsed.score > bestScore) {
-      bestScore = parsed.score;
-      bestDeny = !parsed.negated;
-    } else if (parsed.score === bestScore && !parsed.negated) {
-      bestDeny = true;
+  let compiled: CompiledDisallowRules;
+  if (Object.isFrozen(rules)) {
+    const cached = compiledDisallowCache.get(rules);
+    if (cached) {
+      compiled = cached;
+    } else {
+      compiled = compileDisallowRules(rules);
+      compiledDisallowCache.set(rules, compiled);
     }
+  } else {
+    compiled = compileDisallowRules(rules);
   }
-  return bestDeny;
+  return isHostDisallowedCompiled(rawHost, compiled);
 }
 
 /**
@@ -172,10 +266,11 @@ export function isDisallowedHost(rules: readonly string[], rawHost: string): boo
  * - `*.example.com` covers `a.example.com`, `*.sub.example.com`, and `*.example.com`, never apex `example.com`.
  */
 export function coversHostPattern(outer: string, inner: string): boolean {
-  const a = parseHostPattern(outer, { allowNegated: false, allowIp: true });
-  const b = parseHostPattern(inner, { allowNegated: false, allowIp: true });
+  const a = parseHardExceptPattern(outer);
+  const b = parseHardExceptPattern(inner);
   if (!a || !b) return false;
   if (!a.wildcard) return !b.wildcard && a.base === b.base;
+  if (b.base.startsWith('[') || isIP(b.base) !== 0) return false;
   if (b.wildcard && b.base === a.base) return true;
   return b.base.endsWith(`.${a.base}`);
 }

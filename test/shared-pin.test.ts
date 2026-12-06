@@ -40,4 +40,11 @@ test('vendored src/shared/ files match pinned SHA-256 digests with no unpinned d
       `vendored src/shared/${file} drifted from pinned sha256; run scripts/sync-shared.sh from rollforward instead of editing locally`,
     )
   }
+
+  // S1-15: sync-shared.sh must keep all pinned files (including hosts.ts) in its FILES array
+  const syncScript = fs.readFileSync(path.resolve(sharedDir, '../../scripts/sync-shared.sh'), 'utf8')
+  const filesMatch = /^FILES=\(([^)]+)\)/m.exec(syncScript)
+  assert.ok(filesMatch, 'scripts/sync-shared.sh must define FILES=(...)')
+  const syncedFiles = filesMatch[1].trim().split(/\s+/).sort()
+  assert.deepEqual(syncedFiles, [...pinned.keys()].sort(), 'scripts/sync-shared.sh FILES must match SHA256SUMS entries')
 })
