@@ -5,6 +5,7 @@ import net from 'node:net'
 import dns from 'node:dns'
 import { Duplex } from 'node:stream'
 import { isBlocked } from './blocklists.ts'
+import { isDisallowedHost, matchesAnyHost, normalizeHostname } from './shared/hosts.ts'
 import { page } from './page.ts'
 import {
   DESC_V,
@@ -205,7 +206,20 @@ export type ProxyServer = http.Server & {
   ready: Promise<void>
 }
 
-export type Site = { hosts: string[], internalHosts?: string[], start_url?: string, headers?: Record<string, string>, public?: boolean, open?: boolean, except?: string[], via?: { url: string, token: string, hosts: string[] } }
+export type Site = {
+  hosts: string[]
+  internalHosts?: string[]
+  start_url?: string
+  siteName?: string
+  headers?: Record<string, string>
+  public?: boolean
+  open?: boolean
+  except?: string[]
+  hardExcept?: string[]
+  disallow?: string[]
+  httpsOnlyExternal?: boolean
+  via?: { url: string, token: string, hosts: string[] }
+}
 type Target = { scheme: string, authority: string }
 
 const ALLOWED_FETCH_DESTS = new Set([
@@ -284,7 +298,7 @@ export function startProxy(
   opts?: ProxyV2Options,
 ): ProxyServer {
   const vault = opts?.vault
-  const siteName = opts?.siteName ?? (site.start_url ? URL.parse(site.start_url)?.hostname : undefined) ?? site.hosts[0] ?? 'site'
+  const siteName = site.siteName ?? opts?.siteName ?? (site.start_url ? URL.parse(site.start_url)?.hostname : undefined) ?? site.hosts[0] ?? 'site'
   const byteBudget = opts?.byteBudget ?? new ByteBudget()
   const prefixTimeoutMs = opts?.prefixTimeoutMs ?? 10_000
   const streamTimeoutMs = opts?.streamTimeoutMs ?? 35_000
@@ -305,17 +319,21 @@ export function startProxy(
   const activeUpgradeSockets = new Set<net.Socket>()
   const activeInFlight = new Map<number, { finalize: () => void }>()
 
-  const matches = (list: string[], host: string) => list.some(h => h.toLowerCase() === host || h.startsWith('*.') && host.endsWith(h.slice(1).toLowerCase()))
+  const matches = (list: string[], host: string) => matchesAnyHost(list, host)
   const isSiteHost = (url: URL | null) => Boolean(url && matches(site.hosts, url.hostname))
-  const exact = (host: string) => site.hosts.some(h => h.toLowerCase() === host)
+  const exact = (host: string) => {
+    const norm = normalizeHostname(host)
+    return Boolean(norm && site.hosts.some(h => normalizeHostname(h) === norm))
+  }
   const allowInternal = (host: string) => {
     if (site.public) return false
-    const norm = host.replace(/\.$/, '').toLowerCase()
+    const norm = normalizeHostname(host)
+    if (!norm) return false
     return site.internalHosts !== undefined
-      ? site.internalHosts.some(h => h.toLowerCase() === norm)
+      ? site.internalHosts.some(h => normalizeHostname(h) === norm)
       : exact(norm)
   }
-  const via = (host: string) => !!site.via && matches(site.via.hosts, host.replace(/\.$/, ''))
+  const via = (host: string) => !!site.via && matches(site.via.hosts, host)
   const origin = site.start_url && new URL(site.start_url).origin
   const secureContext = tls.createSecureContext(key)
   const agents = [0, 1, 2].map(() => ({ 'http:': new http.Agent({ keepAlive: true, autoSelectFamily: false }), 'https:': new https.Agent({ keepAlive: true, autoSelectFamily: false }) }))
@@ -392,9 +410,12 @@ export function startProxy(
 
   const check = (url: URL | null) => {
     if (!url) return 'malformed request'
-    const host = url.hostname
-    if ((site.public || site.open) && url.protocol !== 'https:') return 'https only'
-    if (site.open && matches(site.except ?? [], host.replace(/\.$/, ''))) return 'host not on the list'
+    const host = normalizeHostname(url.hostname)
+    if (!host) return 'malformed request'
+    if ((site.public || site.open || (site.httpsOnlyExternal && !allowInternal(host) && !via(host))) && url.protocol !== 'https:') return 'https only'
+    if (site.hardExcept?.length && matches(site.hardExcept, host)) return 'host not on the list'
+    if (site.open && site.except?.length && matches(site.except, host)) return 'host not on the list'
+    if (site.disallow?.length && isDisallowedHost(site.disallow, host)) return 'disallowed by policy'
     if (site.open && isBlocked(host)) return 'on a blocklist'
     const ip = host.replace(/^\[(.*)\]$/, '$1')
     if (net.isIP(ip)) return !exact(host) ? 'host not on the list' : !via(host) && (!allowInternal(host) ? isInternal : isNever)(ip, net.isIP(ip)) ? 'internal address' : undefined

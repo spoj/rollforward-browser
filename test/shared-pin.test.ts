@@ -20,7 +20,7 @@ test('vendored src/shared/ files match pinned SHA-256 digests with no unpinned d
     pinned.set(match[2], match[1])
   }
 
-  for (const required of ['classify.ts', 'redact.ts']) {
+  for (const required of ['classify.ts', 'hosts.ts', 'redact.ts']) {
     assert.ok(pinned.has(required), `SHA256SUMS missing required entry: ${required}`)
   }
 

@@ -7,8 +7,9 @@ import { domainToASCII } from 'node:url'
 import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
 import { ByteBudget, type AuditV2Config, type V2Entry } from './proxy.ts'
+import { isValidDisallowRule } from './shared/hosts.ts'
 
-const VERSION = '0.3.8'
+const VERSION = '0.4.0'
 const port = Number(process.env.BROWSER_PORT ?? 8797)
 const host = process.env.BROWSER_HOST ?? '127.0.0.1'
 const postTtlGcMs = Number(process.env.BROWSER_POST_TTL_GC_MS ?? 25 * 60_000)
@@ -123,6 +124,7 @@ const parseJson = (buf: Buffer) => {
 }
 const names = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^(\*\.)?[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
 const exactNames = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && /^[a-z0-9_.-]+$|^\[[0-9a-f:.]+\]$/i.test(h))
+const disallowRules = (list: unknown) => Array.isArray(list) && list.every(h => typeof h === 'string' && isValidDisallowRule(h, { asciiOnly: true }))
 
 const deleteSession = (s: Session) => {
   enter(s, 'reaping')
@@ -208,7 +210,10 @@ async function open(spec: any, client: typeof clients[number]) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw fail(400, 'request body must be an object')
   validateStorageState(spec.state)
   const { site } = spec
-  if (!site || !names(site.hosts) || !names(site.except ?? []) || site.via && !names(site.via.hosts)) throw fail(400, 'hosts, except and via.hosts: names such as sso.example.com, or *.example.com for any under it')
+  if (!site || !names(site.hosts) || !names(site.except ?? []) || !names(site.hardExcept ?? []) || site.via && !names(site.via.hosts)) throw fail(400, 'hosts, except, hardExcept and via.hosts: names such as sso.example.com, or *.example.com for any under it')
+  if (site.disallow !== undefined && !disallowRules(site.disallow)) throw fail(400, 'disallow: ASCII host patterns such as example.com, *.example.com, or !allow.example.com')
+  if (site.httpsOnlyExternal !== undefined && typeof site.httpsOnlyExternal !== 'boolean') throw fail(400, 'httpsOnlyExternal: boolean')
+  if (site.siteName !== undefined && (typeof site.siteName !== 'string' || !site.siteName.trim() || site.siteName.length > 128)) throw fail(400, 'siteName: non-empty string up to 128 chars')
   const rawInternal = spec.internalHosts ?? site.internalHosts
   if (rawInternal !== undefined && !exactNames(rawInternal)) throw fail(400, 'internalHosts: exact hostnames without wildcards')
   const siteCfg = rawInternal !== undefined ? { ...site, internalHosts: rawInternal } : site
@@ -279,7 +284,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (!url) throw fail(400, 'invalid url')
   const { pathname, searchParams } = url
   if (pathname === '/capabilities' && req.method === 'GET') {
-    return json(res, 200, { version: VERSION, auditV2: 2, seal: true, activity: true })
+    return json(res, 200, { version: VERSION, auditV2: 2, seal: true, activity: true, ceiling: true })
   }
   if (pathname === '/blocked' && req.method === 'GET') {
     if (!blocklist) throw fail(503, 'blocklists not loaded yet')

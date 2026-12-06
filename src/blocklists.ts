@@ -1,3 +1,5 @@
+import { normalizeHostname } from './shared/hosts.ts'
+
 export let blocklist: Set<string> | undefined
 
 export type LoadBlocklistsOptions = {
@@ -78,6 +80,9 @@ export function loadBlocklists(opts?: LoadBlocklistsOptions): Promise<void> {
 }
 
 export const isBlocked = (host: string) => {
-  const parts = host.toLowerCase().replace(/\.$/, '').split('.')
+  if (!blocklist) return true
+  const norm = normalizeHostname(host)
+  if (!norm) return true
+  const parts = norm.split('.')
   return parts.some((_, i) => blocklist!.has(parts.slice(i).join('.')))
 }

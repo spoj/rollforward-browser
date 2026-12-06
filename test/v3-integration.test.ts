@@ -65,13 +65,18 @@ const leftovers = () =>
   execFileSync('podman', ['ps', '-a', '-q', '--filter', `label=rollforward-browser=${port}`]).toString().trim() +
   fs.readdirSync(`${os.tmpdir()}/rollforward-browser-${port}`).join(' ')
 
-test('GET /capabilities advertises v0.3.8, POST /sessions validates auditV2, and rejects dropped semantic+samples projection', async () => {
+test('GET /capabilities advertises v0.4.0 with ceiling, POST /sessions validates auditV2 and ceiling fields, and rejects dropped semantic+samples projection', async () => {
   const cap = await api('GET', '/capabilities')
-  assert.deepEqual(cap.body, { version: '0.3.8', auditV2: 2, seal: true, activity: true })
+  assert.deepEqual(cap.body, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true })
   assert.equal(cap.status, 200)
 
   assert.equal((await api('POST', '/sessions', { site, auditV2: { v: 99 } })).status, 400)
   assert.equal((await api('POST', '/sessions', { site, auditV2: { v: 2, projection: 'semantic+samples' } })).status, 400)
+  assert.equal((await api('POST', '/sessions', { site: { ...site, disallow: ['bücher.example'] } })).status, 400)
+  assert.equal((await api('POST', '/sessions', { site: { ...site, disallow: ['10.0.0.1'] } })).status, 400)
+  assert.equal((await api('POST', '/sessions', { site: { ...site, hardExcept: ['bad host'] } })).status, 400)
+  assert.equal((await api('POST', '/sessions', { site: { ...site, httpsOnlyExternal: 'yes' } })).status, 400)
+  assert.equal((await api('POST', '/sessions', { site: { ...site, siteName: '' } })).status, 400)
 })
 
 test('audit: true without auditV2 opens a v2 session with shots enabled (RF v0.11.0 compat bridge)', async () => {
