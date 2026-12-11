@@ -528,6 +528,27 @@ export function startProxy(
     const draft: V2Entry = { n: cursorCounter + 1, ...entryWithoutN }
     const isSiteWrite = draft.isWrite && matches(site.hosts, extractAuthorityHost(draft.authority))
     const scrubbed = scrubDeep(draft, vault, { skipTopLevelKeys: true })
+    let pBytes = 0
+    if (typeof scrubbed.bodyPreview === 'string') {
+      const capped = scrubbed.reqTrunc
+        ? truncateUtf8HeadTail(scrubbed.bodyPreview, 2048, 2045, 0)
+        : truncateUtf8HeadTail(scrubbed.bodyPreview, 2048)
+      if (!capped) {
+        delete scrubbed.bodyPreview
+      } else {
+        const candidateBytes = Buffer.byteLength(capped, 'utf8')
+        if (previewBytes + candidateBytes <= maxPreviewBytes) {
+          scrubbed.bodyPreview = capped
+          pBytes = candidateBytes
+        } else {
+          delete scrubbed.bodyPreview
+          const prevReasons = scrubbed.completeness.reasons ?? []
+          if (!prevReasons.includes('preview-budget')) {
+            scrubbed.completeness = { ...scrubbed.completeness, reasons: [...prevReasons, 'preview-budget'] }
+          }
+        }
+      }
+    }
     const bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
     const avail = maxLogBytes - logBytes - inflightSiteWrites * MAX_ENTRY_BYTES
 
@@ -540,6 +561,7 @@ export function startProxy(
     scrubbed.n = ++cursorCounter
     log.push(scrubbed)
     logBytes += bytes
+    previewBytes += pBytes
     return scrubbed.n
   }
 
@@ -666,19 +688,12 @@ export function startProxy(
       isWrite,
       isAuth: arrival.isAuth,
       isLive: liveOrChanged,
+      extraScrub: vault && !vault.empty ? (s) => vault.scrub(s).text : undefined,
     })
 
-    let bodyPreview: string | undefined
-    if (extracted.bodyPreview !== undefined && !liveOrChanged && !arrival.isAuth) {
-      const scrubbed = truncateUtf8HeadTail(vault ? vault.scrub(extracted.bodyPreview).text : extracted.bodyPreview, 2048)
-      if (scrubbed) {
-        const pBytes = Buffer.byteLength(scrubbed, 'utf8')
-        if (previewBytes + pBytes <= maxPreviewBytes) {
-          previewBytes += pBytes
-          bodyPreview = scrubbed
-        }
-      }
-    }
+    const bodyPreview = !liveOrChanged && !arrival.isAuth && extracted.bodyPreview
+      ? extracted.bodyPreview
+      : undefined
 
     return {
       ...base,

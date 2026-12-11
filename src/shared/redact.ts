@@ -450,7 +450,7 @@ function scrubNestedJsonStringLiteral(rawValLit: string, depth: number): { repla
     return { uncertainEnd: false }
   }
   const looksContainer = /\\?"[\s]*[{\[]/.test(rawValLit.slice(0, 64))
-  if (rawValLit.length > 16_384 && looksContainer) {
+  if (rawValLit.length > 16_384) {
     return { replacement: `"${REDACTED}"`, uncertainEnd: false }
   }
   if (depth >= 3) {
@@ -523,8 +523,9 @@ function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: 
       }
       if (valStart < len && text.charCodeAt(valStart) === 0x22) {
         const valStr = readJsonStringEndLocal(text, valStart)
+        const rawVal = text.slice(valStart, valStr.end)
         if (valStr.closed) {
-          const nested = scrubNestedJsonStringLiteral(text.slice(valStart, valStr.end), depth)
+          const nested = scrubNestedJsonStringLiteral(rawVal, depth)
           if (nested.replacement !== undefined) {
             if (nested.uncertainEnd) uncertainEnd = true
             parts.push(text.slice(copyFrom, valStart), nested.replacement)
@@ -532,14 +533,21 @@ function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: 
             i = valStr.end
             continue
           }
+        } else if (rawVal.includes('\\"') || rawVal.includes('<') || rawVal.includes('://') || rawVal.includes(':') || rawVal.includes('=')) {
+          uncertainEnd = true
+          parts.push(text.slice(copyFrom, valStart), `"${REDACTED}"`)
+          copyFrom = valStr.end
+          i = valStr.end
+          continue
         }
       }
       i = ws + 1
       continue
     }
     // Non-key JSON string literal (e.g. inside an array ["{\"password\":\"...\"}"] or standalone JSON string)
+    const rawStr = text.slice(i, strEnd)
     if (strRes.closed) {
-      const nested = scrubNestedJsonStringLiteral(text.slice(i, strEnd), depth)
+      const nested = scrubNestedJsonStringLiteral(rawStr, depth)
       if (nested.replacement !== undefined) {
         if (nested.uncertainEnd) uncertainEnd = true
         parts.push(text.slice(copyFrom, i), nested.replacement)
@@ -547,6 +555,12 @@ function scrubJsonLikeSensitiveValuesDetailed(text: string, depth = 0): { text: 
         i = strEnd
         continue
       }
+    } else if (rawStr.includes('\\"') || rawStr.includes('<') || rawStr.includes('://') || rawStr.includes(':') || rawStr.includes('=')) {
+      uncertainEnd = true
+      parts.push(text.slice(copyFrom, i), `"${REDACTED}"`)
+      copyFrom = strEnd
+      i = strEnd
+      continue
     }
     i = strEnd
   }
@@ -1229,8 +1243,12 @@ export function truncateUtf8HeadTail(str: string, maxBytes: number, headBytes?: 
     tBytes += bLen
     tailStart = prev
   }
-  if (tailStart >= 1 && str[tailStart - 1] === '%') tailStart = Math.min(str.length, tailStart + 2)
-  else if (tailStart >= 2 && str[tailStart - 2] === '%' && /[0-9a-fA-F]/.test(str[tailStart - 1])) tailStart = Math.min(str.length, tailStart + 1)
+  if (tailStart >= 1 && str[tailStart - 1] === '%' && tailStart + 1 < str.length && /^[0-9a-fA-F]{2}$/.test(str.slice(tailStart, tailStart + 2))) {
+    tailStart = Math.min(str.length, tailStart + 2)
+  } else if (tailStart >= 2 && str[tailStart - 2] === '%' && /[0-9a-fA-F]/.test(str[tailStart - 1]) && tailStart < str.length && /[0-9a-fA-F]/.test(str[tailStart])) {
+    tailStart = Math.min(str.length, tailStart + 1)
+  }
+  if (tailStart < str.length && isLowSurrogate(str.charCodeAt(tailStart))) tailStart++
 
   if (tailStart <= headEnd) return str.slice(0, headEnd)
   return `${str.slice(0, headEnd)}${ellipsis}${str.slice(tailStart)}`

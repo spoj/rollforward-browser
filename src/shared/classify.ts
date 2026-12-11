@@ -513,8 +513,17 @@ function scrubPreviewStringCore(s: string): string {
   return out
 }
 
-function scrubPreviewString(s: string, maxScan = PREVIEW_MAX_SCAN_CHARS): string {
-  return scrubLargeTextBounded(s, maxScan, scrubPreviewStringCore)
+function truncatePreviewText(str: string, maxBytes: number, headOnly?: boolean): string {
+  return headOnly
+    ? truncateUtf8HeadTail(str, maxBytes, Math.max(0, maxBytes - 3), 0)
+    : truncateUtf8HeadTail(str, maxBytes)
+}
+
+function scrubPreviewString(s: string, maxScan = PREVIEW_MAX_SCAN_CHARS, extraScrub?: (s: string) => string): string {
+  return scrubLargeTextBounded(s, maxScan, chunk => {
+    const out = scrubPreviewStringCore(chunk)
+    return extraScrub ? extraScrub(out) : out
+  })
 }
 
 function scrubPreviewStringLeaf(
@@ -523,6 +532,8 @@ function scrubPreviewStringLeaf(
   maxScan: number,
   depth: number,
   state: { nodes: number },
+  extraScrub?: (s: string) => string,
+  headOnly?: boolean,
 ): string {
   if (!s) return s
   const trimmed = s.trim()
@@ -531,9 +542,9 @@ function scrubPreviewStringLeaf(
     const nested = parseJsonSafe(trimmed)
     if (nested.ok && !nested.dupKeys && nested.value !== null && typeof nested.value === 'object') {
       if (depth >= PREVIEW_MAX_DEPTH || state.nodes >= PREVIEW_MAX_NODES) return REDACTED
-      const scrubbed = scrubJsonForPreview(nested.value, leafCap, maxScan, depth + 1, state)
+      const scrubbed = scrubJsonForPreview(nested.value, leafCap, maxScan, depth + 1, state, extraScrub, headOnly)
       const serialized = JSON.stringify(scrubbed)
-      return serialized ? truncateUtf8HeadTail(serialized, leafCap) : REDACTED
+      return serialized ? truncatePreviewText(serialized, leafCap, headOnly) : REDACTED
     }
   } else if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
     if (s.length > maxScan) return REDACTED
@@ -541,11 +552,15 @@ function scrubPreviewStringLeaf(
     if (nested.ok && typeof nested.value === 'string') {
       if (depth >= PREVIEW_MAX_DEPTH || state.nodes >= PREVIEW_MAX_NODES) return REDACTED
       state.nodes++
-      const innerScrubbed = scrubPreviewStringLeaf(nested.value, leafCap, maxScan, depth + 1, state)
-      return truncateUtf8HeadTail(JSON.stringify(innerScrubbed), leafCap)
+      const innerScrubbed = scrubPreviewStringLeaf(nested.value, leafCap, maxScan, depth + 1, state, extraScrub, headOnly)
+      return truncatePreviewText(JSON.stringify(innerScrubbed), leafCap, headOnly)
     }
   }
-  return truncateUtf8HeadTail(scrubLargeTextBounded(s, maxScan, scrubUnstructuredCore), leafCap)
+  const scrubbed = scrubLargeTextBounded(s, maxScan, chunk => {
+    const out = scrubUnstructuredCore(chunk)
+    return extraScrub ? extraScrub(out) : out
+  })
+  return truncatePreviewText(scrubbed, leafCap, headOnly || s.length > maxScan)
 }
 
 function scrubJsonForPreview(
@@ -554,11 +569,13 @@ function scrubJsonForPreview(
   maxScan: number,
   depth = 0,
   state = { nodes: 0 },
+  extraScrub?: (s: string) => string,
+  headOnly?: boolean,
 ): unknown {
   if (depth >= PREVIEW_MAX_DEPTH || state.nodes >= PREVIEW_MAX_NODES) return '…'
   state.nodes++
   if (typeof value === 'string') {
-    return scrubPreviewStringLeaf(value, leafCap, maxScan, depth, state)
+    return scrubPreviewStringLeaf(value, leafCap, maxScan, depth, state, extraScrub, headOnly)
   }
   if (value === null || typeof value !== 'object') return value
   if (Array.isArray(value)) {
@@ -568,17 +585,19 @@ function scrubJsonForPreview(
         out.push('…')
         break
       }
-      out.push(scrubJsonForPreview(item, leafCap, maxScan, depth + 1, state))
+      out.push(scrubJsonForPreview(item, leafCap, maxScan, depth + 1, state, extraScrub, headOnly))
     }
     return out
   }
   const out = Object.create(null) as Record<string, unknown>
   for (const [rawKey, child] of Object.entries(value as Record<string, unknown>)) {
     if (state.nodes >= PREVIEW_MAX_NODES) break
-    const safeKey = isCredentialBearingKey(rawKey) ? REDACTED : rawKey
+    const safeKey = isCredentialBearingKey(rawKey)
+      ? REDACTED
+      : (extraScrub ? extraScrub(rawKey) : rawKey)
     const scrubbedVal = isSensitiveKey(rawKey) || isSensitiveContainerKey(rawKey)
       ? REDACTED
-      : scrubJsonForPreview(child, leafCap, maxScan, depth + 1, state)
+      : scrubJsonForPreview(child, leafCap, maxScan, depth + 1, state, extraScrub, headOnly)
     Object.defineProperty(out, safeKey, {
       value: scrubbedVal,
       enumerable: true,
@@ -608,13 +627,15 @@ export function buildScrubbedBodyPreview(
   decodedBuf: Buffer | undefined,
   reqType?: string,
   maxBytes = 4096,
-  opts?: { truncated?: boolean },
+  opts?: { truncated?: boolean; extraScrub?: (s: string) => string },
 ): string | undefined {
   if (!decodedBuf || decodedBuf.length === 0 || maxBytes <= 0) return undefined
   const ct = normalizeContentType(reqType)
   if (ct && (ct.startsWith('multipart/') || isBinaryContentType(ct) || ct === 'text/html' || ct === 'application/xhtml+xml')) return undefined
   if (hasBinaryMagic(decodedBuf)) return undefined
-  const text = decodeUtf8Prefix(decodedBuf, opts?.truncated ?? true)
+  const truncated = opts?.truncated
+  const extraScrub = opts?.extraScrub
+  const text = decodeUtf8Prefix(decodedBuf, truncated ?? true)
   if (text === null || !text.trim()) return undefined
 
   const maxScan = Math.max(PREVIEW_MAX_SCAN_CHARS, maxBytes * 2)
@@ -633,7 +654,7 @@ export function buildScrubbedBodyPreview(
       formState.nodes++
       const safeKey = isCredentialBearingKey(p.rawKey) || isCredentialBearingKey(p.key)
         ? REDACTED
-        : scrubPreviewString(p.key, maxScan)
+        : scrubPreviewString(p.key, maxScan, extraScrub)
       if (!p.hasEq) {
         outParts.push(safeKey)
         continue
@@ -641,10 +662,12 @@ export function buildScrubbedBodyPreview(
       if (isSensitiveKey(p.key) || isSensitiveContainerKey(p.key) || isSensitiveValue(p.val) || isSensitiveValue(p.rawVal)) {
         outParts.push(`${safeKey}=${REDACTED}`)
       } else {
-        outParts.push(`${safeKey}=${scrubPreviewStringLeaf(p.val, leafCap, maxScan, 1, formState)}`)
+        const scrubbedVal = scrubPreviewStringLeaf(p.val, leafCap, maxScan, 1, formState, extraScrub, truncated)
+        const finalVal = extraScrub && scrubbedVal === p.val && extraScrub(p.rawVal) !== p.rawVal ? REDACTED : scrubbedVal
+        outParts.push(`${safeKey}=${finalVal}`)
       }
     }
-    const out = truncateUtf8HeadTail(outParts.join('&'), maxBytes)
+    const out = truncatePreviewText(outParts.join('&'), maxBytes, truncated)
     return out || undefined
   }
 
@@ -654,15 +677,18 @@ export function buildScrubbedBodyPreview(
     !parsed.dupKeys &&
     (ct === 'application/json' || Boolean(ct?.endsWith('+json')) || (parsed.value !== null && typeof parsed.value === 'object'))
   ) {
-    const scrubbed = scrubJsonForPreview(parsed.value, leafCap, maxScan)
+    const scrubbed = scrubJsonForPreview(parsed.value, leafCap, maxScan, 0, { nodes: 0 }, extraScrub, truncated)
     const serialized = JSON.stringify(scrubbed)
     if (!serialized) return undefined
-    const out = truncateUtf8HeadTail(serialized, maxBytes)
+    const out = truncatePreviewText(serialized, maxBytes, truncated)
     return out || undefined
   }
 
-  const scrubbed = scrubLargeTextBounded(text, maxScan, scrubUnstructuredCore)
-  const out = truncateUtf8HeadTail(scrubbed, maxBytes)
+  const scrubbed = scrubLargeTextBounded(text, maxScan, chunk => {
+    const out = scrubUnstructuredCore(chunk)
+    return extraScrub ? extraScrub(out) : out
+  })
+  const out = truncatePreviewText(scrubbed, maxBytes, truncated || text.length > maxScan)
   return out || undefined
 }
 
@@ -686,6 +712,7 @@ export type ExtractInput = {
   isLive?: boolean
   includePreview?: boolean
   previewMaxBytes?: number
+  extraScrub?: (s: string) => string
 }
 
 export type ExtractOutput = {
@@ -790,7 +817,10 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
 
     const wantPreview = input.includePreview !== false
     const bodyPreview = wantPreview && input.isWrite && !input.isLive && !input.decodeError && hasBody
-      ? buildScrubbedBodyPreview(rawBuf, input.reqType, input.previewMaxBytes ?? 4096, { truncated: !input.bodyComplete })
+      ? buildScrubbedBodyPreview(rawBuf, input.reqType, input.previewMaxBytes ?? 4096, {
+          truncated: !input.bodyComplete,
+          extraScrub: input.extraScrub,
+        })
       : undefined
 
     const fullyIntact = input.bodyComplete && !input.decodeError && !dupKeys

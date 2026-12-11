@@ -469,4 +469,17 @@ test('Round 5 redaction hardening: sid, array JSON, XML key body, quoted JSON qu
   const longCookieless = `/(` + 'A(1)'.repeat(2000) + ')/page'
   assert.equal(redactAuditTarget(longCookieless), longCookieless)
   assert.ok(performance.now() - t0 < 200, `linear Round 5 checks took ${(performance.now() - t0).toFixed(1)}ms`)
+
+  // 8. Audit Angle A: >16 KiB prose-prefixed escaped JSON string, unclosed nested JSON, extension-suffixed auth paths, and surrogate-safe %XX tail truncation
+  const bigDupJson = `{"a":1,"a":2,"note":"ctx: {\\"password\\":\\"DupLargePw99\\",\\"pad\\":\\"${'x'.repeat(17_000)}\\"}"}`
+  assert.equal(scrubFreeTextSecrets(bigDupJson).includes('DupLargePw99'), false)
+  const unclosedArr = `["{\\"password\\":\\"UnclosedArrPw99\\",\\"pad\\":\\"${'x'.repeat(100)}`
+  assert.equal(scrubFreeTextSecrets(unclosedArr).includes('UnclosedArrPw99'), false)
+  for (const p of ['/login.aspx', '/login.jsp', '/login.php', '/signin.do']) {
+    assert.equal(isAuthUrl(`https://erp.example.com${p}`), true, `${p} must be classified as auth URL`)
+  }
+  const emojiTail = `${'a'.repeat(1600)}%a\ud83d\ude00${'b'.repeat(507)}`
+  const truncEmoji = truncateUtf8HeadTail(emojiTail, 2048)
+  assert.equal(truncEmoji.isWellFormed(), true, 'truncateUtf8HeadTail must never split surrogate pairs after %')
+  assert.ok(Buffer.byteLength(truncEmoji, 'utf8') <= 2048)
 })

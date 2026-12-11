@@ -54,23 +54,33 @@ type LruBucket = {
 
 const COOKIE_ATTRS = new Set(['path', 'domain', 'expires', 'max-age', 'samesite'])
 
+function unwrapQuotedCookie(val: string): string | undefined {
+  return val.length >= 2 && val.startsWith('"') && val.endsWith('"') ? val.slice(1, -1) : undefined
+}
+
 function forEachCookieValue(cookie: string, add: (val: string) => void, skipAttrs = false, strictDecode = false): void {
+  const ingest = (v: string) => {
+    if (!v) return
+    add(v)
+    if (strictDecode) {
+      try {
+        const dec = decodeURIComponent(v)
+        if (dec !== v) add(dec)
+      } catch {}
+    } else {
+      const dec = safeDecodeURIComponent(v)
+      if (dec !== v) add(dec)
+    }
+  }
   for (const part of cookie.split(';')) {
     const eq = part.indexOf('=')
     if (eq < 0) continue
     if (skipAttrs && COOKIE_ATTRS.has(part.slice(0, eq).trim().toLowerCase())) continue
     const raw = part.slice(eq + 1).trim()
     if (!raw) continue
-    add(raw)
-    if (strictDecode) {
-      try {
-        const dec = decodeURIComponent(raw)
-        if (dec !== raw) add(dec)
-      } catch {}
-    } else {
-      const dec = safeDecodeURIComponent(raw)
-      if (dec !== raw) add(dec)
-    }
+    ingest(raw)
+    const unquoted = unwrapQuotedCookie(raw)
+    if (unquoted) ingest(unquoted)
   }
 }
 
@@ -100,7 +110,8 @@ class BoundedTrustedPool {
 }
 
 const AUTH_HOST_RE = /^(?:login|signin|sso|auth|idp|sts|adfs|oauth|accounts)\.|(?:^|\.)(?:okta|oktapreview|auth0|onelogin|pingidentity|duosecurity|login\.microsoftonline|login\.live)\.com$/i
-const AUTH_PATH_RE = /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|logout|auth|authenticate|authentication|oauth|oauth2|oidc|saml|saml2|sso|adfs|token|tokenrequest|authorize|callback|mfa|2fa|otp|totp|webauthn|passkey|password|passwd|reset-password|forgot-password|change-password|j_security_check|kmsi)(?:\/|$)/i
+const AUTH_PATH_RE = /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|logout|auth|authenticate|authentication|oauth|oauth2|oidc|saml|saml2|sso|adfs|token|tokenrequest|authorize|callback|mfa|2fa|otp|totp|webauthn|passkey|password|passwd|reset-password|forgot-password|change-password|j_security_check|kmsi)(?:\.(?:do|jsp|html?|xhtml|aspx?|php|cfm|action|cgi|pl))?(?:\/|$)/i
+const VAULT_SENTINEL = '[REDACTED:vault]'
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -333,6 +344,12 @@ export class SecretVault {
       this.addToken(val)
       const dec = safeDecodeURIComponent(val)
       if (dec !== val) this.addToken(dec)
+      const unquoted = unwrapQuotedCookie(val)
+      if (unquoted) {
+        this.addToken(unquoted)
+        const decUnq = safeDecodeURIComponent(unquoted)
+        if (decUnq !== unquoted) this.addToken(decUnq)
+      }
     }
   }
 
@@ -378,6 +395,16 @@ export class SecretVault {
       } catch {}
       const jsonEsc = JSON.stringify(secret).slice(1, -1)
       if (jsonEsc !== secret) variants.add(jsonEsc)
+      if (/[&<>"']/.test(secret)) {
+        const xmlEsc = secret
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;')
+        if (xmlEsc !== secret) variants.add(xmlEsc)
+        if (secret.includes("'")) variants.add(xmlEsc.replace(/&apos;/g, '&#39;'))
+      }
     }
     if (!variants.size) return out
 
@@ -437,13 +464,28 @@ export class SecretVault {
     if (!input || this.empty) return { text: input, count: 0 }
     this.compile()
     if (!this.matchers.length && !this.literalFallbacks.length) return { text: input, count: 0 }
+    if (input.includes(VAULT_SENTINEL)) {
+      const parts = input.split(VAULT_SENTINEL)
+      let count = 0
+      for (let i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue
+        const r = this.scrubChunk(parts[i])
+        parts[i] = r.text
+        count += r.count
+      }
+      return { text: parts.join(VAULT_SENTINEL), count }
+    }
+    return this.scrubChunk(input)
+  }
+
+  private scrubChunk(input: string): { text: string; count: number } {
     if (this.matchers.length === 1 && !this.literalFallbacks.length) {
       const re = this.matchers[0]
       re.lastIndex = 0
       let count = 0
       const text = input.replace(re, () => {
         count++
-        return '[REDACTED:vault]'
+        return VAULT_SENTINEL
       })
       return { text, count }
     }
@@ -479,14 +521,14 @@ export class SecretVault {
       if (s < curEnd) {
         if (e > curEnd) curEnd = e
       } else {
-        out += input.slice(cursor, curStart) + '[REDACTED:vault]'
+        out += input.slice(cursor, curStart) + VAULT_SENTINEL
         count++
         cursor = curEnd
         curStart = s
         curEnd = e
       }
     }
-    out += input.slice(cursor, curStart) + '[REDACTED:vault]' + input.slice(curEnd)
+    out += input.slice(cursor, curStart) + VAULT_SENTINEL + input.slice(curEnd)
     count++
     return { text: out, count }
   }

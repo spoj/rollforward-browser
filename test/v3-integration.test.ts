@@ -67,9 +67,9 @@ const leftovers = () =>
   execFileSync('podman', ['ps', '-a', '-q', '--filter', `label=rollforward-browser=${port}`]).toString().trim() +
   fs.readdirSync(`${os.tmpdir()}/rollforward-browser-${port}`).join(' ')
 
-test('GET /capabilities advertises v0.4.0 with ceiling + sessionsV4, and POST /sessions + POST /v4/sessions validate auditV2 and ceiling fields', async () => {
+test('GET /capabilities advertises v0.4.1 with ceiling + sessionsV4, and POST /sessions + POST /v4/sessions validate auditV2 and ceiling fields', async () => {
   const cap = await api('GET', '/capabilities')
-  assert.deepEqual(cap.body, { version: '0.4.0', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true })
+  assert.deepEqual(cap.body, { version: '0.4.1', auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true })
   assert.equal(cap.status, 200)
 
   const tooManyDisallow = Array.from({ length: MAX_DISALLOW_RULES + 1 }, (_, i) => `r${i}.example.test`)

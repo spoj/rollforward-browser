@@ -730,7 +730,7 @@ test('preview redaction closes embedded JSON/form/HTML leaks, runs linearly on 6
   assert.equal(isStructuredBody(Buffer.from('{"a":1}'), 'text/plain'), true)
 })
 
-test('Round 3 extract hardening: codec-header 0-byte uninspected, binary {+NUL, +xml MIME preservation, truncated octet dupKeys, shape-truncated, oversized JSON leaf, form keys, HTML/XML edge cases', () => {
+test('Round 3 extract hardening: codec-header 0-byte uninspected, binary {+NUL, +xml MIME preservation, truncated octet dupKeys, oversized JSON leaf, form keys, HTML/XML edge cases', () => {
   // Codec header truncated mid-header -> 0 decoded bytes must emit encoded-prefix-uninspected
   for (const [enc, partial] of [
     ['gzip', Buffer.from([0x1f, 0x8b, 0x08])],

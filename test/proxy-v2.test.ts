@@ -439,7 +439,7 @@ test('proxy V2 entries emit double-scrubbed <=2 KiB bodyPreview (omitted on auth
   assert.equal(budgetEntry.reqOmitted, 'budget')
   assert.equal('bodyPreview' in budgetEntry, false)
 
-  // Per-session preview byte budget caps total persisted bodyPreview bytes while still recording HTTP entries
+  // Per-session preview byte budget caps total persisted bodyPreview bytes while still recording HTTP entries and completeness reason
   const hCap = await setupHarness(t, { maxPreviewBytes: 60 })
   await hCap.sendReq('POST', '/p1', { 'content-type': 'application/json' }, JSON.stringify({ msg: 'first-entry-fits-easily' }))
   await hCap.sendReq('POST', '/p2', { 'content-type': 'application/json' }, JSON.stringify({ msg: 'second-entry-exceeds-60-byte-session-cap' }))
@@ -448,6 +448,66 @@ test('proxy V2 entries emit double-scrubbed <=2 KiB bodyPreview (omitted on auth
   assert.ok(p1?.bodyPreview?.includes('first-entry-fits-easily'))
   assert.equal(p2?.status, 200)
   assert.equal('bodyPreview' in p2!, false, 'session preview cap omits bodyPreview on overflow entries')
+  assert.ok(p2?.completeness.reasons?.includes('preview-budget'), 'session preview cap stamps preview-budget completeness reason')
+
+  // Audit Angle A regressions:
+  // 1. Pre-vault 2 KiB head+tail boundary MUST NOT split vaulted secrets, and nested JSON double-escaping MUST NOT evade SecretVault
+  const vaultA = new SecretVault()
+  const boundaryCookie = 'Tok8fK2mN9pQ4rS7vX1z'
+  const driveSecret = 'MySecretPass2026!'
+  const escSecret = 'My"Pass\\99'
+  const xmlSecret = 'P@ss&Word<1>'
+  vaultA.ingestSetCookie(`sid="${boundaryCookie}"; Path=/; HttpOnly`)
+  vaultA.addTrustedDrive(driveSecret)
+  vaultA.addTrustedDrive(escSecret)
+  vaultA.addTrustedDrive(xmlSecret)
+  vaultA.addTrustedDrive('REDACTED')
+  const hVault = await setupHarness(t, { vault: vaultA })
+
+  const headPad = 'a'.repeat(1520)
+  const midPad = 'b'.repeat(2500)
+  const tailPad = 'c'.repeat(504)
+  await hVault.sendReq('POST', '/vault-boundary', { 'content-type': 'application/json' }, JSON.stringify({
+    note: `${headPad}${boundaryCookie}${midPad}${driveSecret}${tailPad}`,
+    blob: JSON.stringify({ inner: escSecret }),
+  }))
+  await hVault.sendReq('POST', '/vault-xml', { 'content-type': 'application/xml' }, `<req><memo>P@ss&amp;Word&lt;1&gt;</memo><tok>${boundaryCookie}</tok></req>`)
+  await hVault.sendReq('POST', '/vault-redact-cap', { 'content-type': 'application/json' }, JSON.stringify({
+    text: `${'REDACTED '.repeat(260)}`,
+  }))
+  await hVault.sendReq('POST', '/login.aspx', { 'content-type': 'application/x-www-form-urlencoded' }, 'ctl00$Main$Pass=EnterprisePw123&user=alice')
+
+  const vBound = hVault.log.find((e): e is V2Entry => !e.rec && e.path === '/vault-boundary')!
+  assert.ok(vBound.bodyPreview && Buffer.byteLength(vBound.bodyPreview, 'utf8') <= 2048)
+  assert.equal(vBound.bodyPreview.includes('Tok8fK2m'), false, 'head boundary must not leak vaulted cookie fragment')
+  assert.equal(vBound.bodyPreview.includes('Pass2026'), false, 'tail boundary must not leak vaulted drive fragment')
+  assert.equal(vBound.bodyPreview.includes('My\\"Pass'), false, 'nested JSON vaulted secret must be scrubbed')
+  assert.equal(vBound.bodyPreview.includes('My"Pass'), false)
+
+  const vXml = hVault.log.find((e): e is V2Entry => !e.rec && e.path === '/vault-xml')!
+  assert.ok(vXml.bodyPreview)
+  assert.equal(vXml.bodyPreview.includes('P@ss'), false, 'XML-entity vaulted secret must be scrubbed')
+  assert.equal(vXml.bodyPreview.includes(boundaryCookie), false, 'RFC 6265 quoted cookie inner value must be scrubbed')
+
+  const vCap = hVault.log.find((e): e is V2Entry => !e.rec && e.path === '/vault-redact-cap')!
+  assert.ok(vCap.bodyPreview && Buffer.byteLength(vCap.bodyPreview, 'utf8') <= 2048, 'double SecretVault scrub must never expand past 2048 bytes')
+  assert.equal(vCap.bodyPreview.includes('[[REDACTED:vault]:vault]'), false, 'sentinel must not be re-scrubbed')
+
+  const vAspx = hVault.log.find((e): e is V2Entry => !e.rec && e.path === '/login.aspx')!
+  assert.equal(vAspx.reqOmitted, 'auth-url')
+  assert.equal('bodyPreview' in vAspx, false, '/login.aspx must omit bodyPreview')
+
+  // 2. >64 KiB truncated unclosed nested JSON string & cut-edge static token at byte 65536 must NOT leak
+  const nestedTrunc = Buffer.from(`{"payload":"{\\"password\\":\\"OversizedLeafPw88\\",\\"pad\\":\\"${'a'.repeat(70_000)}"}`)
+  await hVault.sendReq('POST', '/trunc-nested', { 'content-type': 'application/json' }, nestedTrunc)
+  const vTruncNested = hVault.log.find((e): e is V2Entry => !e.rec && e.path === '/trunc-nested')!
+  assert.equal((vTruncNested.bodyPreview ?? '').includes('OversizedLeafPw88'), false, 'truncated unclosed nested JSON secret must fail closed')
+
+  const cutEdgeTok = 'ghp_1234567890abcdefghij123456'
+  const cutEdgePrefix = 'x'.repeat(65_536 - 18)
+  await hVault.sendReq('POST', '/trunc-edge', { 'content-type': 'text/plain' }, Buffer.from(cutEdgePrefix + cutEdgeTok))
+  const vTruncEdge = hVault.log.find((e): e is V2Entry => !e.rec && e.path === '/trunc-edge')!
+  assert.equal((vTruncEdge.bodyPreview ?? '').includes('ghp_1234567890'), false, 'truncated prefix must use head-only truncation so 64 KiB cut edge never leaks')
 })
 
 test('exact 65,536-byte body is marked complete while 65,537 bytes is marked truncated (S3-14)', async t => {

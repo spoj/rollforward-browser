@@ -153,6 +153,7 @@ export type ExtractInput = {
   isWrite: boolean
   isAuth: boolean
   isLive: boolean
+  extraScrub?: (s: string) => string
 }
 
 export type ExtractOutput = {
@@ -233,6 +234,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       isLive: input.isLive,
       includePreview: !omitBody,
       previewMaxBytes: 2048,
+      extraScrub: input.extraScrub,
     })
 
     let reqTrunc: true | undefined

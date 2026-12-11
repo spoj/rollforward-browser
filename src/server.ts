@@ -14,7 +14,7 @@ import {
   validateHardExceptPattern,
 } from './shared/hosts.ts'
 
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const port = Number(process.env.BROWSER_PORT ?? 8797)
 const host = process.env.BROWSER_HOST ?? '127.0.0.1'
 const postTtlGcMs = Number(process.env.BROWSER_POST_TTL_GC_MS ?? 25 * 60_000)
