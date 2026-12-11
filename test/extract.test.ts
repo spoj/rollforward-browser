@@ -11,13 +11,14 @@ import {
   normalizeContentType,
 } from '../src/extract.ts'
 
-test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML, and upgrade requests without app extractors or bodyPreview', () => {
+test('extractSemantic emits pure HTTP transport descriptors with <=2 KiB scrubbed bodyPreview for JSON, form, XML, and upgrade requests', () => {
   const jsonPayload = JSON.stringify({
     formName: 'P0411_W0411A',
     version: 'ZJDE0001',
     formServiceAction: 'U',
+    password: 'SecretFormPassword99',
     formActions: [
-      { command: 'SetControlValue', controlID: '18', value: 'ACME Corp Secret Vendor Note' },
+      { command: 'SetControlValue', controlID: '18', value: 'ACME Corp Vendor Note' },
       { command: 'DoAction', controlID: '12' },
     ],
   })
@@ -43,10 +44,10 @@ test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML,
   assert.equal(jsonRes.reqTrunc, undefined)
   assert.equal(jsonRes.decodeComplete, true)
   assert.deepEqual(jsonRes.completeness, { transport: 'complete', decode: 'complete', extract: 'complete' })
-  assert.equal(jsonRes.bodyShape?.['formName'], 'string')
-  assert.equal(jsonRes.bodyShape?.['formActions[].value'], 'string')
-  assert.ok(!JSON.stringify(jsonRes).includes('ACME Corp'))
-  assert.equal('bodyPreview' in jsonRes, false, 'browser ExtractOutput must never carry bodyPreview')
+  assert.equal('bodyShape' in jsonRes, false)
+  assert.ok(jsonRes.bodyPreview && Buffer.byteLength(jsonRes.bodyPreview, 'utf8') <= 2048)
+  assert.ok(jsonRes.bodyPreview.includes('P0411_W0411A'))
+  assert.ok(!jsonRes.bodyPreview.includes('SecretFormPassword99'))
   assert.equal('graphqlOp' in jsonRes, false)
 
   // Method-override effectiveMethod flows cleanly into rest:<effectiveMethod>
@@ -70,9 +71,9 @@ test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML,
     { family: 'rest', op: 'rest:DELETE', resource: "/_api/web/lists/getbytitle('Invoices')/items(42)", coverage: 'complete' },
   ])
   assert.equal(delRes.reqOmitted, undefined)
-  assert.deepEqual(delRes.bodyShape, { id: 'number' })
+  assert.equal(delRes.bodyPreview, '{"id":42}')
 
-  // GraphQL-shaped JSON POST is treated as pure HTTP transport
+  // GraphQL-shaped JSON POST is treated as pure HTTP transport with scrubbed bodyPreview
   const gqlRes = extractSemantic({
     url: new URL('https://app.example/graphql'),
     sanitizedPath: '/graphql',
@@ -93,9 +94,9 @@ test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML,
   ])
   assert.equal('graphqlOp' in gqlRes, false)
   assert.equal(gqlRes.reqOmitted, undefined)
-  assert.deepEqual(gqlRes.bodyShape, { operationName: 'string', query: 'string', 'variables.id': 'number' })
+  assert.ok(gqlRes.bodyPreview?.includes('ApprovePO'))
 
-  // XML / SOAP-shaped POST is treated as pure HTTP transport (no SOAP extractor)
+  // XML / SOAP-shaped POST is treated as pure HTTP transport (no SOAP extractor) with scrubbed bodyPreview
   const xmlRes = extractSemantic({
     url: new URL('https://app.example/VoucherManager'),
     sanitizedPath: '/VoucherManager',
@@ -114,10 +115,10 @@ test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML,
   assert.deepEqual(xmlRes.actions, [
     { family: 'rest', op: 'rest:POST', resource: '/VoucherManager', coverage: 'complete' },
   ])
-  assert.equal(xmlRes.bodyShape, undefined)
+  assert.ok(xmlRes.bodyPreview?.includes('ApproveVoucher'))
   assert.equal(xmlRes.reqOmitted, undefined)
 
-  // Form-urlencoded body produces form bodyShape without leaking values
+  // Form-urlencoded body produces scrubbed bodyPreview (business params kept, credentials redacted)
   const formRes = extractSemantic({
     url: new URL('https://app.example/submit'),
     sanitizedPath: '/submit',
@@ -126,16 +127,52 @@ test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML,
     kind: 'http',
     rawHeaders: {},
     reqType: 'application/x-www-form-urlencoded',
-    decodedBuf: Buffer.from('amount=42.5&approved=true&note=Confidential'),
+    decodedBuf: Buffer.from('amount=42.5&approved=true&password=FormSecret99&note=Invoice42'),
     bodyComplete: true,
     transport: 'complete',
     isWrite: true,
     isAuth: false,
     isLive: false,
   })
-  assert.deepEqual(formRes.bodyShape, { amount: 'number', approved: 'boolean', note: 'string' })
-  assert.ok(!JSON.stringify(formRes).includes('Confidential'))
+  assert.ok(formRes.bodyPreview?.includes('amount=42.5') && formRes.bodyPreview?.includes('password=[REDACTED]'))
+  assert.ok(!JSON.stringify(formRes).includes('FormSecret99'))
   assert.equal(formRes.reqOmitted, undefined)
+
+  // HTML bodies omit bodyPreview
+  const htmlRes = extractSemantic({
+    url: new URL('https://app.example/render'),
+    sanitizedPath: '/render',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'text/html',
+    decodedBuf: Buffer.from('<form><input type="password" value="HtmlPw1"></form>'),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.equal(htmlRes.bodyPreview, undefined)
+
+  // Large JSON write preview is capped at <= 2 KiB
+  const bigJsonRes = extractSemantic({
+    url: new URL('https://app.example/big'),
+    sanitizedPath: '/big',
+    method: 'POST',
+    effectiveMethod: 'POST',
+    kind: 'http',
+    rawHeaders: {},
+    reqType: 'application/json',
+    decodedBuf: Buffer.from(JSON.stringify({ data: 'x'.repeat(10_000) })),
+    bodyComplete: true,
+    transport: 'complete',
+    isWrite: true,
+    isAuth: false,
+    isLive: false,
+  })
+  assert.ok(bigJsonRes.bodyPreview && Buffer.byteLength(bigJsonRes.bodyPreview, 'utf8') <= 2048)
 
   // Read request (isWrite: false) emits no actions and extract: 'none'
   const readRes = extractSemantic({
@@ -177,7 +214,7 @@ test('extractSemantic emits pure HTTP transport descriptors for JSON, form, XML,
 })
 
 test('extractSemantic emits reqOmitted only on actual omission (live|auth-url|binary|encoded) and sets reqTrunc on truncation', () => {
-  // live omits bodyShape and records reqOmitted: 'live'
+  // live omits bodyPreview and records reqOmitted: 'live'
   const liveRes = extractSemantic({
     url: new URL('https://app.example/update'),
     sanitizedPath: '/update',
@@ -194,11 +231,11 @@ test('extractSemantic emits reqOmitted only on actual omission (live|auth-url|bi
     isLive: true,
   })
   assert.equal(liveRes.reqOmitted, 'live')
-  assert.equal(liveRes.bodyShape, undefined)
+  assert.equal(liveRes.bodyPreview, undefined)
   assert.ok(liveRes.completeness.reasons?.includes('live'))
   assert.ok(!JSON.stringify(liveRes).includes('live-human-data'))
 
-  // auth-url omits bodyShape and records reqOmitted: 'auth-url' (B-17)
+  // auth-url omits bodyPreview and records reqOmitted: 'auth-url' (B-17)
   const authRes = extractSemantic({
     url: new URL('https://app.example/login'),
     sanitizedPath: '/login',
@@ -214,12 +251,12 @@ test('extractSemantic emits reqOmitted only on actual omission (live|auth-url|bi
     isAuth: true,
     isLive: false,
   })
-  assert.equal(authRes.bodyShape, undefined)
+  assert.equal(authRes.bodyPreview, undefined)
   assert.equal(authRes.reqOmitted, 'auth-url')
   assert.ok(authRes.completeness.reasons?.includes('auth-url'))
   assert.ok(!JSON.stringify(authRes).includes('MyRawSecretPass'))
 
-  // binary PNG and multipart payloads omit bodyShape and record reqOmitted: 'binary'
+  // binary PNG and multipart payloads omit bodyPreview and record reqOmitted: 'binary'
   for (const [label, reqType, buf, reason] of [
     ['png magic', 'application/octet-stream', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'binary'],
     ['multipart', 'multipart/mixed', Buffer.from('--batch_123\r\nDELETE /items/1'), 'multipart'],
@@ -241,7 +278,7 @@ test('extractSemantic emits reqOmitted only on actual omission (live|auth-url|bi
       isLive: false,
     })
     assert.equal(binRes.reqOmitted, 'binary', label)
-    assert.equal(binRes.bodyShape, undefined, label)
+    assert.equal(binRes.bodyPreview, undefined, label)
     assert.equal(binRes.completeness.extract, 'opaque', label)
     assert.ok(binRes.completeness.reasons?.includes(reason), label)
     assert.equal(binRes.actions[0].family, 'rest', label)
@@ -324,7 +361,7 @@ test('extractSemantic handles dupKeys, malformed JSON, octet-stream JSON sniffin
   assert.equal(dupRes.actions[0].coverage, 'partial')
   assert.equal(dupRes.completeness.extract, 'partial')
   assert.ok(dupRes.completeness.reasons?.includes('dupKeys'))
-  assert.deepEqual(dupRes.bodyShape, { action: 'string' })
+  assert.ok(dupRes.bodyPreview?.includes('"action":"delete"'))
 
   // Malformed JSON on application/json marks extract: 'opaque' without throwing extractor-error
   const badJson = extractSemantic({
@@ -348,7 +385,7 @@ test('extractSemantic handles dupKeys, malformed JSON, octet-stream JSON sniffin
   assert.equal(badJson.actions[0].op, 'rest:POST')
   assert.equal(badJson.actions[0].coverage, 'partial')
 
-  // Complete JSON object labeled application/octet-stream still parses bodyShape cleanly
+  // Complete JSON object labeled application/octet-stream still extracts cleanly without bodyPreview (binary content-type)
   const octetJson = extractSemantic({
     url: new URL('https://app.example/custom'),
     sanitizedPath: '/custom',
@@ -365,7 +402,7 @@ test('extractSemantic handles dupKeys, malformed JSON, octet-stream JSON sniffin
     isLive: false,
   })
   assert.equal(octetJson.reqOmitted, undefined)
-  assert.deepEqual(octetJson.bodyShape, { 'payload.version': 'number', 'payload.ok': 'boolean' })
+  assert.equal(octetJson.bodyPreview, undefined)
   assert.equal(octetJson.actions[0].op, 'rest:POST')
   assert.equal(octetJson.actions[0].coverage, 'complete')
 
@@ -765,46 +802,6 @@ test('Round 3 extract hardening: codec-header 0-byte uninspected, binary {+NUL, 
     isLive: false,
   })
   assert.equal(ambOctetDup.dupKeys, true)
-
-  // >64-field JSON and form bodies mark shape-truncated and extract: 'partial'
-  const manyFields: Record<string, number> = {}
-  for (let i = 0; i < 70; i++) manyFields[`f${i}`] = i
-  const bigShape = extractSemantic({
-    url: new URL('https://ex.test/many'),
-    sanitizedPath: '/many',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: { 'content-type': 'application/json' },
-    reqType: 'application/json',
-    decodedBuf: Buffer.from(JSON.stringify(manyFields)),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(bigShape.completeness.extract, 'partial')
-  assert.ok(bigShape.completeness.reasons?.includes('shape-truncated'))
-
-  const manyForm = Array.from({ length: 70 }, (_, i) => `k${i}=v${i}`).join('&')
-  const bigForm = extractSemantic({
-    url: new URL('https://ex.test/form'),
-    sanitizedPath: '/form',
-    method: 'POST',
-    effectiveMethod: 'POST',
-    kind: 'http',
-    rawHeaders: { 'content-type': 'application/x-www-form-urlencoded' },
-    reqType: 'application/x-www-form-urlencoded',
-    decodedBuf: Buffer.from(manyForm),
-    bodyComplete: true,
-    transport: 'complete',
-    isWrite: true,
-    isAuth: false,
-    isLive: false,
-  })
-  assert.equal(bigForm.completeness.extract, 'partial')
-  assert.ok(bigForm.completeness.reasons?.includes('shape-truncated'))
 
   // Oversized serialized JSON string leaf is redacted instead of falling back to escaped text
   const oversizedLeaf = JSON.stringify({ password: 'OversizedLeafPw88', pad: 'a'.repeat(70_000) })

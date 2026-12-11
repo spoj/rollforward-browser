@@ -1164,105 +1164,9 @@ export function isDataLikeKey(key: string): boolean {
   return isHighEntropyString(key, 20)
 }
 
-export function scrubStructuralKey(k: string): string {
-  return isDataLikeKey(k) ? '<key>' : k
-}
-
-const setOwnProp = (obj: Record<string, string>, key: string, value: string): void => {
-  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
-}
-
-export function buildBodyShapeWithMeta(
-  value: unknown,
-  maxDepth = 6,
-  maxPaths = 64,
-): { shape: Record<string, string>; truncated: boolean } {
-  const shape: Record<string, string> = {}
-  let count = 0
-  let truncated = false
-
-  const add = (path: string, type: string) => {
-    if (Object.hasOwn(shape, path)) {
-      if (shape[path] !== type) setOwnProp(shape, path, 'mixed')
-      return
-    }
-    if (count >= maxPaths) {
-      truncated = true
-      return
-    }
-    setOwnProp(shape, path, type)
-    count++
-  }
-
-  const scalarType = (v: unknown): string => (v === null ? 'null' : typeof v)
-
-  const walk = (v: unknown, prefix: string, depth: number) => {
-    if (count >= maxPaths) {
-      truncated = true
-      return
-    }
-    if (v === null || typeof v !== 'object') {
-      add(prefix || '$', scalarType(v))
-      return
-    }
-    if (Array.isArray(v)) {
-      const arrPath = prefix ? `${prefix}[]` : '[]'
-      if (v.length === 0) {
-        add(arrPath, 'empty')
-        return
-      }
-      if (depth >= maxDepth) {
-        truncated = true
-        add(arrPath, 'array')
-        return
-      }
-      if (v.length > 16) truncated = true
-      let hasObj = false
-      const primTypes = new Set<string>()
-      for (const el of v.slice(0, 16)) {
-        if (el !== null && typeof el === 'object') {
-          hasObj = true
-          walk(el, arrPath, depth + 1)
-        } else {
-          primTypes.add(scalarType(el))
-        }
-      }
-      if (primTypes.size > 0) {
-        add(arrPath, primTypes.size === 1 ? [...primTypes][0] : 'mixed')
-      }
-      return
-    }
-    const entries = Object.entries(v as Record<string, unknown>)
-    if (entries.length === 0) {
-      add(prefix || '$', 'object')
-      return
-    }
-    if (depth >= maxDepth) {
-      truncated = true
-      add(prefix || '$', 'object')
-      return
-    }
-    for (const [rawKey, child] of entries) {
-      if (count >= maxPaths) {
-        truncated = true
-        break
-      }
-      const k = scrubStructuralKey(rawKey)
-      walk(child, prefix ? `${prefix}.${k}` : k, depth + 1)
-    }
-  }
-
-  walk(value, '', 0)
-  return { shape, truncated }
-}
-
-export function buildBodyShape(value: unknown, maxDepth = 6, maxPaths = 64): Record<string, string> {
-  return buildBodyShapeWithMeta(value, maxDepth, maxPaths).shape
-}
-
 export type FormPair = { raw: string; rawKey: string; rawVal: string; key: string; val: string; hasEq: boolean }
 
-// Single form-urlencoded / query-string walker shared by query sanitization and form body shape.
+// Single form-urlencoded / query-string walker shared by query sanitization and preview scrubbing.
 export function* pairs(raw: string): Generator<FormPair> {
   const q = raw.startsWith('?') ? raw.slice(1) : raw
   for (const part of q.split('&')) {
@@ -1283,30 +1187,6 @@ export function* pairs(raw: string): Generator<FormPair> {
       }
     }
   }
-}
-
-export function buildFormBodyShapeWithMeta(raw: string, maxPaths = 64): { shape: Record<string, string>; truncated: boolean } {
-  const shape: Record<string, string> = {}
-  let count = 0
-  let truncated = false
-  for (const p of pairs(raw)) {
-    if (!p.raw) continue
-    const k = p.hasEq ? scrubStructuralKey(p.key) : '<valueless>'
-    const t = p.val === '' ? 'empty' : NUMERIC_RE.test(p.val) ? 'number' : (p.val === 'true' || p.val === 'false') ? 'boolean' : 'string'
-    if (Object.hasOwn(shape, k)) {
-      if (shape[k] !== t) setOwnProp(shape, k, 'mixed')
-    } else if (count < maxPaths) {
-      setOwnProp(shape, k, t)
-      count++
-    } else {
-      truncated = true
-    }
-  }
-  return { shape, truncated }
-}
-
-export function buildFormBodyShape(raw: string, maxPaths = 64): Record<string, string> {
-  return buildFormBodyShapeWithMeta(raw, maxPaths).shape
 }
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff

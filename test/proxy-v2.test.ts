@@ -261,7 +261,7 @@ test('internalHosts refuses private/internal IPs for all hosts not in internalHo
   assert.match(blocked2.body, /internal address/)
 })
 
-test('exit scrubDeep scrubs vault secrets from URLs, Referers, bodyShape keys, and errors', async t => {
+test('exit scrubDeep scrubs vault secrets from URLs, Referers, bodyPreview, and errors', async t => {
   const vault = new SecretVault()
   vault.addTrustedDrive('TopSecretRef99')
   const { sendReq, log } = await setupHarness(t, { vault })
@@ -274,7 +274,7 @@ test('exit scrubDeep scrubs vault secrets from URLs, Referers, bodyShape keys, a
   assert.ok(json.includes('[REDACTED:vault]'))
 })
 
-test('finalizeAtSeal records in-flight POST as dispatch: unknown, preserves bodyShape, and releases ByteBudget to 0', async t => {
+test('finalizeAtSeal records in-flight POST as dispatch: unknown, preserves bodyPreview, and releases ByteBudget to 0', async t => {
   const byteBudget = new ByteBudget()
   const { sockPath, upPort, setHandler, proxy, log } = await setupHarness(t, { byteBudget })
   let reqArrivedResolve!: () => void
@@ -300,7 +300,7 @@ test('finalizeAtSeal records in-flight POST as dispatch: unknown, preserves body
   assert.ok(entry)
   assert.equal(entry.dispatch, 'unknown')
   assert.equal(entry.incomplete, true)
-  assert.deepEqual(entry.bodyShape, { pending: 'boolean', amount: 'number' })
+  assert.equal(entry.bodyPreview, '{"pending":true,"amount":42}')
   assert.equal(summary?.incompleteAtSeal, 1)
 })
 
@@ -367,8 +367,9 @@ test('A2-02: vault secrets equal to fixed V2Entry keys or site hostname never cr
   assert.equal(entry.isWrite, true)
   assert.equal(typeof entry.authority, 'string')
   assert.ok(entry.authority.includes('[REDACTED:vault]'), 'authority value still scrubbed')
-  assert.equal(entry.bodyShape?.['[REDACTED:vault]'], 'string', 'nested bodyShape key still scrubbed')
-  assert.equal(entry.bodyShape?.normal, 'number')
+  assert.ok(entry.bodyPreview?.includes('[REDACTED:vault]'), 'vault secret scrubbed inside bodyPreview')
+  assert.ok(entry.bodyPreview?.includes('"normal":1'))
+  assert.equal(entry.bodyPreview?.includes('secret-val'), true)
 })
 
 test('A2-19: slow request whose headers arrive after streamTimeoutMs reports final HTTP status in http_end', async t => {
@@ -392,34 +393,44 @@ test('A2-19: slow request whose headers arrive after streamTimeoutMs reports fin
   assert.ok((late.resBytes ?? 0) > 0)
 })
 
-test('proxy V2 entries emit pure HTTP rest descriptors without graphqlOp, soapaction hdr, policy-profile reqOmitted, or bodyPreview', async t => {
-  const { sendReq, log } = await setupHarness(t)
+test('proxy V2 entries emit double-scrubbed <=2 KiB bodyPreview (omitted on auth/live/binary/multipart/HTML) with 256 KiB session budget', async t => {
+  const vault = new SecretVault()
+  vault.addTrustedHeader('LiveCookieSecret88')
+  const { sendReq, log } = await setupHarness(t, { vault })
 
-  await sendReq('POST', '/graphql', { 'content-type': 'application/json' }, JSON.stringify({ query: 'mutation M { ok }', variables: { id: 7 } }))
+  await sendReq('POST', '/graphql', { 'content-type': 'application/json' }, JSON.stringify({ query: 'mutation M { ok }', variables: { id: 7 }, password: 'InlinePw1', note: 'tok=LiveCookieSecret88' }))
   await sendReq('POST', '/soap', { 'content-type': 'text/xml', soapaction: '"ApproveVoucher"' }, '<soap:Envelope><soap:Body><ApproveVoucher/></soap:Body></soap:Envelope>')
   await sendReq('POST', '/bin', { 'content-type': 'application/octet-stream' }, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  await sendReq('POST', '/html', { 'content-type': 'text/html' }, '<form><input type="password" value="HtmlPw2"></form>')
+  await sendReq('POST', '/login', { 'content-type': 'application/json' }, JSON.stringify({ user: 'alice', note: 'auth-body' }))
 
   const entries = log.filter((e): e is V2Entry => !e.rec)
-  assert.equal(entries.length, 3)
+  assert.equal(entries.length, 5)
 
-  const [gql, soap, bin] = entries
+  const [gql, soap, bin, html, auth] = entries
   assert.deepEqual(gql.actions, [{ family: 'rest', op: 'rest:POST', resource: '/graphql', coverage: 'complete' }])
-  assert.deepEqual(gql.bodyShape, { query: 'string', 'variables.id': 'number' })
+  assert.equal('bodyShape' in gql, false)
   assert.equal(gql.reqOmitted, undefined)
   assert.equal('graphqlOp' in gql, false)
-  assert.equal('bodyPreview' in gql, false)
+  assert.ok(gql.bodyPreview && Buffer.byteLength(gql.bodyPreview, 'utf8') <= 2048)
+  assert.ok(gql.bodyPreview.includes('mutation M { ok }'))
+  assert.ok(gql.bodyPreview.includes('[REDACTED]') && gql.bodyPreview.includes('[REDACTED:vault]'))
+  assert.ok(!gql.bodyPreview.includes('InlinePw1') && !gql.bodyPreview.includes('LiveCookieSecret88'))
 
   assert.deepEqual(soap.actions, [{ family: 'rest', op: 'rest:POST', resource: '/soap', coverage: 'complete' }])
   assert.equal(soap.hdr, undefined)
   assert.equal(soap.reqOmitted, undefined)
-  assert.equal('bodyPreview' in soap, false)
+  assert.ok(soap.bodyPreview?.includes('ApproveVoucher'))
 
   assert.deepEqual(bin.actions, [{ family: 'rest', op: 'rest:POST', resource: '/bin', coverage: 'partial' }])
   assert.equal(bin.reqOmitted, 'binary')
-  assert.equal(bin.bodyShape, undefined)
   assert.equal('bodyPreview' in bin, false)
 
-  // Budget exhaustion sets reqOmitted: 'budget'
+  assert.equal('bodyPreview' in html, false)
+  assert.equal(auth.reqOmitted, 'auth-url')
+  assert.equal('bodyPreview' in auth, false)
+
+  // Budget exhaustion sets reqOmitted: 'budget' and omits bodyPreview
   const tinyBudget = new ByteBudget(4)
   const h2 = await setupHarness(t, { byteBudget: tinyBudget })
   await h2.sendReq('POST', '/over-budget', { 'content-type': 'application/json' }, JSON.stringify({ big: 'payload-over-budget' }))
@@ -427,6 +438,16 @@ test('proxy V2 entries emit pure HTTP rest descriptors without graphqlOp, soapac
   assert.ok(budgetEntry)
   assert.equal(budgetEntry.reqOmitted, 'budget')
   assert.equal('bodyPreview' in budgetEntry, false)
+
+  // Per-session preview byte budget caps total persisted bodyPreview bytes while still recording HTTP entries
+  const hCap = await setupHarness(t, { maxPreviewBytes: 60 })
+  await hCap.sendReq('POST', '/p1', { 'content-type': 'application/json' }, JSON.stringify({ msg: 'first-entry-fits-easily' }))
+  await hCap.sendReq('POST', '/p2', { 'content-type': 'application/json' }, JSON.stringify({ msg: 'second-entry-exceeds-60-byte-session-cap' }))
+  const p1 = hCap.log.find((e): e is V2Entry => !e.rec && e.path === '/p1')
+  const p2 = hCap.log.find((e): e is V2Entry => !e.rec && e.path === '/p2')
+  assert.ok(p1?.bodyPreview?.includes('first-entry-fits-easily'))
+  assert.equal(p2?.status, 200)
+  assert.equal('bodyPreview' in p2!, false, 'session preview cap omits bodyPreview on overflow entries')
 })
 
 test('exact 65,536-byte body is marked complete while 65,537 bytes is marked truncated (S3-14)', async t => {

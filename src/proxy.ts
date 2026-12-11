@@ -48,6 +48,7 @@ export type AuditV2Config = {
 export type SafeRequestProjection = SharedSafeRequestProjection & {
   cdpCursor?: number
   httpCursor?: number
+  bodyPreview?: string
   reqTrunc?: true
   reqOmitted?: BodyOmittedReason
   logoutNav?: true
@@ -189,6 +190,7 @@ export type ProxyV2Options = {
   prefixTimeoutMs?: number
   streamTimeoutMs?: number
   maxLogBytes?: number
+  maxPreviewBytes?: number
 }
 
 export type ProxyController = {
@@ -235,6 +237,7 @@ const ALLOWED_FETCH_DESTS = new Set([
 ])
 
 const MAX_ENTRY_BYTES = 12 * 1024
+const MAX_PREVIEW_BYTES_PER_SESSION = 256 * 1024
 const MAX_PAGE_BYTES = 4 * 1024 * 1024
 
 const internal = new net.BlockList(), never = new net.BlockList()
@@ -309,11 +312,13 @@ export function startProxy(
   const prefixTimeoutMs = opts?.prefixTimeoutMs ?? 10_000
   const streamTimeoutMs = opts?.streamTimeoutMs ?? 35_000
   const maxLogBytes = opts?.maxLogBytes ?? 6 * 1024 * 1024
+  const maxPreviewBytes = opts?.maxPreviewBytes ?? MAX_PREVIEW_BYTES_PER_SESSION
   const isLiveNow = opts?.isLiveOrCooldown ?? isLive
 
   let seqCounter = 0
   let cursorCounter = 0
   let logBytes = 0
+  let previewBytes = 0
   let inflightSiteWrites = 0
   let droppedGets = 0
   let refusedFullCount = 0
@@ -663,6 +668,18 @@ export function startProxy(
       isLive: liveOrChanged,
     })
 
+    let bodyPreview: string | undefined
+    if (extracted.bodyPreview !== undefined && !liveOrChanged && !arrival.isAuth) {
+      const scrubbed = truncateUtf8HeadTail(vault ? vault.scrub(extracted.bodyPreview).text : extracted.bodyPreview, 2048)
+      if (scrubbed) {
+        const pBytes = Buffer.byteLength(scrubbed, 'utf8')
+        if (previewBytes + pBytes <= maxPreviewBytes) {
+          previewBytes += pBytes
+          bodyPreview = scrubbed
+        }
+      }
+    }
+
     return {
       ...base,
       ...(reqType && { reqType }),
@@ -671,7 +688,7 @@ export function startProxy(
       decodeComplete: extracted.decodeComplete,
       completeness: extracted.completeness,
       actions: extracted.actions,
-      ...(extracted.bodyShape && { bodyShape: extracted.bodyShape }),
+      ...(bodyPreview !== undefined && { bodyPreview }),
       ...(extracted.dupKeys && { dupKeys: true as const }),
       ...(extracted.reqTrunc && { reqTrunc: true as const }),
       ...(extracted.reqOmitted && { reqOmitted: extracted.reqOmitted }),
@@ -1061,6 +1078,7 @@ export function startProxy(
     clear: () => {
       log.length = 0
       logBytes = 0
+      previewBytes = 0
       inflightSiteWrites = 0
     },
   }

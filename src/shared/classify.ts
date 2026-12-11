@@ -1,6 +1,4 @@
 import {
-  buildBodyShapeWithMeta,
-  buildFormBodyShapeWithMeta,
   isCredentialBearingKey,
   isDataLikeKey,
   isSensitiveContainerKey,
@@ -76,7 +74,6 @@ export type SafeRequestProjection = {
   decodeComplete: boolean
   completeness: Completeness
   actions: SemanticAction[]
-  bodyShape?: Record<string, string>
   dupKeys?: true
   live?: true
 }
@@ -688,11 +685,11 @@ export type ExtractInput = {
   isWrite: boolean
   isLive?: boolean
   includePreview?: boolean
+  previewMaxBytes?: number
 }
 
 export type ExtractOutput = {
   actions: SemanticAction[]
-  bodyShape?: Record<string, string>
   bodyPreview?: string
   dupKeys?: true
   completeness: Completeness
@@ -787,32 +784,16 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
 
     const body = prepareExtractBody(rawBuf, input.reqType, input.bodyComplete)
     if (body.reasons.length) reasons.push(...body.reasons)
-    const { hasBody, isBinary, decodedText, isJson, parsedJson, structuredJsonParseFailed } = body
+    const { hasBody, isBinary, structuredJsonParseFailed } = body
     const dupKeys = body.dupKeys || Boolean(input.rawDupKeys)
     if (dupKeys && !reasons.includes('dupKeys')) reasons.push('dupKeys')
 
-    let bodyShape: Record<string, string> | undefined
-    let shapeTruncated = false
-    if (!input.isLive && hasBody && !isBinary) {
-      if (isJson && parsedJson !== null && typeof parsedJson === 'object') {
-        const res = buildBodyShapeWithMeta(parsedJson)
-        bodyShape = res.shape
-        shapeTruncated = res.truncated
-        if (shapeTruncated && !reasons.includes('shape-truncated')) reasons.push('shape-truncated')
-      } else if (decodedText !== undefined && input.reqType === 'application/x-www-form-urlencoded') {
-        const res = buildFormBodyShapeWithMeta(decodedText)
-        bodyShape = res.shape
-        shapeTruncated = res.truncated
-        if (shapeTruncated && !reasons.includes('shape-truncated')) reasons.push('shape-truncated')
-      }
-    }
-
     const wantPreview = input.includePreview !== false
     const bodyPreview = wantPreview && input.isWrite && !input.isLive && !input.decodeError && hasBody
-      ? buildScrubbedBodyPreview(rawBuf, input.reqType, 4096, { truncated: !input.bodyComplete })
+      ? buildScrubbedBodyPreview(rawBuf, input.reqType, input.previewMaxBytes ?? 4096, { truncated: !input.bodyComplete })
       : undefined
 
-    const fullyIntact = input.bodyComplete && !input.decodeError && !dupKeys && !shapeTruncated
+    const fullyIntact = input.bodyComplete && !input.decodeError && !dupKeys
     const defaultCov: SemanticAction['coverage'] = fullyIntact ? 'complete' : 'partial'
     const actions: SemanticAction[] = input.isWrite
       ? [{
@@ -829,7 +810,6 @@ export function extractSemanticWithBody(input: ExtractInput): ExtractSemanticDet
     return {
       output: {
         actions,
-        bodyShape: bodyShape && Object.keys(bodyShape).length > 0 ? bodyShape : undefined,
         ...(bodyPreview !== undefined && { bodyPreview }),
         dupKeys: dupKeys ? true : undefined,
         completeness: {

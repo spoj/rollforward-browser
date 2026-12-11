@@ -157,7 +157,7 @@ export type ExtractInput = {
 
 export type ExtractOutput = {
   actions: SemanticAction[]
-  bodyShape?: Record<string, string>
+  bodyPreview?: string
   dupKeys?: true
   completeness: Completeness
   decodeComplete: boolean
@@ -231,7 +231,8 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
       transportReasons: reasons,
       isWrite: input.isWrite,
       isLive: input.isLive,
-      includePreview: false,
+      includePreview: !omitBody,
+      previewMaxBytes: 2048,
     })
 
     let reqTrunc: true | undefined
@@ -249,7 +250,7 @@ export function extractSemantic(input: ExtractInput): ExtractOutput {
 
     return {
       actions: shared.actions,
-      ...(!omitBody && shared.bodyShape && Object.keys(shared.bodyShape).length > 0 && { bodyShape: shared.bodyShape }),
+      ...(!omitBody && shared.bodyPreview !== undefined && { bodyPreview: shared.bodyPreview }),
       ...(shared.dupKeys && { dupKeys: true as const }),
       completeness: {
         transport: input.transport,

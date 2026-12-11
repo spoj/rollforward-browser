@@ -2,7 +2,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SecretVault,
-  buildBodyShape,
   isAuthUrl,
   isSensitiveKey,
   isTokenShaped,
@@ -34,29 +33,6 @@ test('parseJsonSafe detects duplicate keys including unicode-escaped duplicates'
   const parsed = parseJsonSafe('{"a":1,"\\u0061":2}')
   assert.equal(parsed.ok, true)
   if (parsed.ok) assert.equal(parsed.dupKeys, true)
-})
-
-test('bodyShape collapses arrays, strips scalar values, and masks data-like map keys', () => {
-  const doc = {
-    formName: 'P0411_W0411A',
-    items: [{ amount: 100.5, active: true }, { amount: 200.0, active: false }],
-    byEmail: { 'jane.doe@example.com': { total: 5 } },
-    byUuid: { '550e8400-e29b-41d4-a716-446655440000': 'ok' },
-    byNum: { '123456': 'row' },
-    byLong: { ['a'.repeat(33)]: 'val' },
-  }
-  const shape = buildBodyShape(doc)
-  assert.equal(shape['formName'], 'string')
-  assert.equal(shape['items[].amount'], 'number')
-  assert.equal(shape['items[].active'], 'boolean')
-  assert.equal(shape['byEmail.<key>.total'], 'number')
-  assert.equal(shape['byUuid.<key>'], 'string')
-  assert.equal(shape['byNum.<key>'], 'string')
-  assert.equal(shape['byLong.<key>'], 'string')
-  const serialized = JSON.stringify(shape)
-  for (const leak of ['jane.doe@example.com', '550e8400', '123456', 'P0411_W0411A']) {
-    assert.ok(!serialized.includes(leak), `leaked ${leak}`)
-  }
 })
 
 test('SecretVault two-pool isolation prevents cookie poisoning and preserves trusted drive/header secrets under LRU flood', () => {
@@ -335,13 +311,9 @@ test('shared redactor catches JSESSIONID, __REQUESTDIGEST, matrix jsessionid, de
   assert.equal(scrubText(shortJwt).text, '[REDACTED]')
   assert.equal(redactAuditTarget(`/p/${wsJwt}`).includes('SigPartExample'), false)
   assert.equal(redactAuditTarget(`/p/${shortJwt}`).includes('SigPartExample'), false)
-  // Structured JSON credentials in query values and JSON member names
+  // Structured JSON credentials in query values
   const qJson = encodeURIComponent(JSON.stringify({ password: 'QueryJsonPw42', keep: 1 }))
   assert.equal(redactAuditTarget(`/api?context=${qJson}`).includes('QueryJsonPw42'), false)
-  const shape = buildBodyShape({ '/doc?token=KeyTokenSecret42': 1, password: 'ok' })
-  assert.equal(JSON.stringify(shape).includes('KeyTokenSecret42'), false)
-  assert.equal(shape['<key>'], 'number')
-  assert.equal(shape['password'], 'string')
   // Ordinary prose containing "Basic plan" is preserved while real Basic base64 creds are scrubbed
   assert.equal(scrubText('Upgrade to Basic plan or Basic account').text, 'Upgrade to Basic plan or Basic account')
   assert.equal(scrubText('Basic dXNlcjpwYXNz').text, '[REDACTED]')
@@ -401,10 +373,6 @@ test('Round 3 redaction hardening: linear key/JWT/URL bounds, UTF-8 Basic, e30 &
   assert.equal(redactAuditTarget('/app?PHPSESSID=abc123def456ghi789jkl012mn').includes('abc123def456'), false)
   assert.equal(redactAuditTarget('/(S(lit3py55t21z5v55vlm25s55))/login.aspx'), '/[REDACTED:seg]/login.aspx')
 
-  // Short structured JSON member name redacted in bodyShape
-  const shortKeyShape = buildBodyShape({ '{"password":"MemPw"}': 1 })
-  assert.equal(JSON.stringify(shortKeyShape).includes('MemPw'), false)
-
   // Logout URL/path matching edge cases
   assert.equal(isLogoutUrl('https://portal.test/logout.xhtml'), true)
   assert.equal(isLogoutUrl('https://portal.test/app#/account%2Flogout'), true)
@@ -429,12 +397,10 @@ test('Round 4 redaction hardening: JSON query with ?, encoded matrix %3B, query 
   assert.equal(redactAuditTarget(`/api?${badParamName}=1`).includes('QueryNameTok99'), false)
   assert.equal(redactAuditTarget(`/api?${badParamName}`).includes('QueryNameTok99'), false)
 
-  // 4. Nested serialized JSON inside JSON prose + XML key/value attributes + wrapped structured member names
+  // 4. Nested serialized JSON inside JSON prose + XML key/value attributes
   const nestedJsonProse = JSON.stringify({ body: JSON.stringify({ password: 'NestedJsonPw99' }) })
   assert.equal(scrubFreeTextSecrets(nestedJsonProse).includes('NestedJsonPw99'), false)
   assert.equal(scrubFreeTextSecrets('<setting key="password" value="XmlAttrPw99"/>').includes('XmlAttrPw99'), false)
-  const wrappedKeyShape = buildBodyShape({ '{"a":"{\\"password\\":\\"WrapPw99\\"}"}': 1 })
-  assert.equal(JSON.stringify(wrappedKeyShape).includes('WrapPw99'), false)
 
   // 5. Already-redacted header continuation + punctuation-leading password
   const hdrCont = scrubFreeTextSecrets('Authorization: Bearer tok123\n  indented-secret-part\nstatus=ok')
@@ -459,12 +425,7 @@ test('Round 4 redaction hardening: JSON query with ?, encoded matrix %3B, query 
   assert.equal(scrubFreeTextSecretsDetailed('Approve. {"password": secret only after finance}').redactedUnquotedSpan, true)
   assert.equal(scrubFreeTextSecretsDetailed('Approve. <Password>secret only after finance').redactedUnquotedSpan, true)
 
-  // 8. Mixed arrays preserve scalar entries alongside object fields
-  const mixed = buildBodyShape({ entries: [{ name: 'a' }, 42] })
-  assert.equal(mixed['entries[].name'], 'string')
-  assert.equal(mixed['entries[]'], 'number')
-
-  // 9. Compound ASP.NET cookieless modifier group redacted
+  // 8. Compound ASP.NET cookieless modifier group redacted
   assert.equal(redactAuditTarget('/(X(1)S(lit3py55t21z5v55vlm25s55))/login.aspx'), '/[REDACTED:seg]/login.aspx')
 })
 
