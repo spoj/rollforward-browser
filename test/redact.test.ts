@@ -13,6 +13,12 @@ import {
 } from '../src/redact.ts'
 import { isLogoutPath, isLogoutUrl, redactAuditTarget, scrubFreeTextSecrets, scrubFreeTextSecretsDetailed } from '../src/shared/redact.ts'
 
+test('personal access tokens are masked in free text and URL paths', () => {
+  const token = 'rft_' + 'ab-_'.repeat(8)
+  assert.ok(!scrubFreeTextSecrets('prefix' + token + 'tail').includes(token))
+  assert.ok(!sanitizeUrl('https://test.invalid/' + token).url.includes(token))
+})
+
 test('sensitive key classification preserves ordinary business fields and catches credentials + compound suffixes', () => {
   for (const k of ['AuthorizationNumber', 'PrimaryKey', 'TrainingSession', 'PassFail', 'PostalCode', 'Secretary', 'CreditLimit', 'AccountNumber', 'OrderCode', 'InvoiceKey']) {
     assert.equal(isSensitiveKey(k), false, `expected ${k} to be preserved`)
