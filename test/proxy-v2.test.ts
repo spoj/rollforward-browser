@@ -199,6 +199,53 @@ test('guard rejects unsupported messages and preserves hard controls, including 
   assert.match((log.at(-1) as V2Entry).blocked!, /host/)
 })
 
+test('enforced GET reserves an audit outcome before an allow, and capacity is rechecked on release', async t => {
+  const guard = new Guard('enforce')
+  const small = await setupHarness(t, { guard, maxLogBytes: 12 * 1024 })
+  const pending = small.sendReq('GET', '/effect')
+  const { id } = await nextOffer(guard)
+  const second = await small.sendReq('GET', '/another')
+  assert.equal(second.status, 403)
+  assert.match(second.body, /audit log full/)
+  assert.equal(guard.answer(id, 'allow'), true)
+  assert.equal((await pending).status, 200)
+  assert.equal((small.log[0] as V2Entry).guard?.id, id)
+  assert.equal((small.log[0] as V2Entry).dispatch, 'dispatched')
+  assert.equal((await small.sendReq('HEAD', '/more')).status, 403)
+  assert.equal(small.upstreamHits.length, 1)
+
+  const other = new Guard('enforce')
+  const limited = await setupHarness(t, { guard: other, maxUpstreams: 1 })
+  let release!: () => void
+  limited.setHandler((_req, res) => { release = () => res.end() })
+  const a = limited.sendReq('GET', '/a')
+  const first = await nextOffer(other)
+  const b = limited.sendReq('GET', '/b')
+  const last = await nextOffer(other)
+  assert.equal(other.answer(first.id, 'allow'), true)
+  await t.waitFor(() => assert.ok(release))
+  assert.equal(other.answer(last.id, 'allow'), false)
+  assert.equal((await b).status, 403)
+  release()
+  assert.equal((await a).status, 200)
+  assert.equal(limited.upstreamHits.length, 1)
+})
+
+test('guarded upgrades without any origin response log an unknown outcome', async t => {
+  const reject = http.createServer().listen(0, '127.0.0.1')
+  reject.on('connect', (_req, sock) => sock.end('HTTP/1.1 403 Forbidden\r\n\r\n'))
+  await once(reject, 'listening')
+  t.after(() => reject.close())
+  const via = { url: 'http://127.0.0.1:' + (reject.address() as net.AddressInfo).port, token: 'tunnel', hosts: ['t.example'] }
+  for (const mode of ['observe', 'enforce'] as const) {
+    const guard = new Guard(mode)
+    if (mode === 'enforce') guard.takeover()
+    const { sendReq, log } = await setupHarness(t, { guard }, { via })
+    assert.equal((await sendReq('GET', '/socket', { connection: 'upgrade', upgrade: 'websocket' })).status, 502)
+    assert.equal((log[0] as V2Entry).dispatch, 'unknown')
+  }
+})
+
 test('guard polls are bounded, single-delivery and session-local; poll abort frees the waiter', async t => {
   const guard = new Guard('enforce')
   const other = new Guard('enforce')

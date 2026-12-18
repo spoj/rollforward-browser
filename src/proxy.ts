@@ -194,6 +194,7 @@ export type ProxyV2Options = {
   prefixTimeoutMs?: number
   streamTimeoutMs?: number
   maxLogBytes?: number
+  maxUpstreams?: number
   maxPreviewBytes?: number
 }
 
@@ -335,6 +336,8 @@ export function startProxy(
   let gate: 'open' | 'stopped' | 'sealed' = 'open'
   const closed = () => gate !== 'open' || guard?.stopped || guard?.expired
   const activeUpstreams = new Set<http.ClientRequest | net.Socket>()
+  const maxUpstreams = Math.min(256, opts?.maxUpstreams ?? 256)
+  const atCapacity = () => guard && activeUpstreams.size >= maxUpstreams
   const activeTunnels = new Set<net.Socket>()
   const activeUpgradeSockets = new Set<net.Socket>()
   const activeInFlight = new Map<number, { finalize: () => void }>()
@@ -580,14 +583,26 @@ export function startProxy(
 
     const draft: V2Entry = { n: cursorCounter + 1, ...entryWithoutN }
     const isSiteWrite = draft.isWrite && matches(site.hosts, extractAuthorityHost(draft.authority))
-    const { scrubbed, pBytes } = scrubProjection(draft, previewBytes)
+    let { scrubbed, pBytes } = scrubProjection(draft, previewBytes)
     if (draft.guard) {
       // These are generated states, not request fields; a cookie matching
       // 'manual' or 'dispatched' must not corrupt the audit protocol.
       scrubbed.guard = draft.guard
       scrubbed.dispatch = draft.dispatch
     }
-    const bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
+    let bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
+    if (draft.guard && hadSiteWriteReservation && bytes > MAX_ENTRY_BYTES) {
+      // Escapes and late vault matches can expand a valid projection after
+      // reservation. Keep attribution and outcome, not oversized details.
+      delete scrubbed.bodyPreview
+      delete scrubbed.from
+      scrubbed.reqOmitted = 'budget'
+      scrubbed.url = scrubbed.path = '/'
+      scrubbed.actions = []
+      scrubbed.completeness = { ...draft.completeness, extract: 'none', reasons: ['audit-budget'] }
+      pBytes = 0
+      bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
+    }
     const avail = maxLogBytes - logBytes - inflightSiteWrites * MAX_ENTRY_BYTES
 
     if (bytes > avail && !hadSiteWriteReservation) {
@@ -607,7 +622,7 @@ export function startProxy(
     if (gate === 'sealed') return
     const full = scrubDeep({ n: cursorCounter + 1, ...rec }, vault, { skipTopLevelKeys: true })
     const bytes = Buffer.byteLength(JSON.stringify(full), 'utf8')
-    if (logBytes + bytes > maxLogBytes + 64 * 1024) {
+    if (logBytes + bytes + (guard ? inflightSiteWrites * MAX_ENTRY_BYTES : 0) > maxLogBytes + 64 * 1024) {
       droppedLateOutcomes++
       return
     }
@@ -616,8 +631,7 @@ export function startProxy(
     logBytes += bytes
   }
 
-  const captureArrival = (req: http.IncomingMessage, prepareOutbound = true) => {
-    const startMs = performance.now()
+  const captureArrival = (req: http.IncomingMessage, prepareOutbound = true, startMs = performance.now()) => {
     const url = urlOf(req)
     const t = new Date().toISOString()
     const seq = ++seqCounter
@@ -806,7 +820,7 @@ export function startProxy(
       if (result !== 'allow') return refuse(result, id)
       if (closed() || hosts !== site.hosts || guard.generation !== ctx.generation || !bytes || !safe ||
           !req.complete || req.socket.destroyed || res.destroyed || isLiveNow()) return refuse('cancelled', id)
-      const blocked = check(url)
+      const blocked = check(url) ?? (atCapacity() ? 'proxy full' : undefined)
       if (blocked) return refuse('cancelled', id, blocked)
       if (performance.now() - startMs >= HOLD_MS) return refuse('timeout', id)
       const sent = dispatch(ctx, res, reservation, { bytes, safe, log: report(startMs, 'allow', id) })
@@ -845,15 +859,16 @@ export function startProxy(
     req.on('data', capture)
   }
 
-  const forward = (req: http.IncomingMessage, res: http.ServerResponse) => {
+  const forward = (req: http.IncomingMessage, res: http.ServerResponse, expectContinue = false) => {
+    const startMs = performance.now()
     if (closed()) {
       res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: session sealed\n')
       return
     }
-    const ctx = captureArrival(req)
-    const { startMs, url, arrival } = ctx
+    const ctx = captureArrival(req, true, startMs)
+    const { url, arrival } = ctx
 
-    const blocked = check(url) ?? (guard && activeUpstreams.size >= 256 ? 'proxy full' : undefined)
+    const blocked = check(url) ?? (atCapacity() ? 'proxy full' : undefined)
     if (blocked) {
       const safe = buildProjection(ctx, { kind: 'http', dispatched: false })
       appendV2Entry({ ...safe, status: 403, blocked, dispatch: 'not_dispatched', ms: Math.round(performance.now() - startMs),
@@ -863,8 +878,11 @@ export function startProxy(
       return
     }
 
+    if (expectContinue) res.writeContinue()
+    // A protected GET may itself be the business effect. Don't release it
+    // unless we have reserved space to reconcile that individual attempt.
     const reservation = createSiteWriteReservation()
-    if (!reservation.tryReserve(arrival.isWrite && isSiteHost(url))) {
+    if (!reservation.tryReserve(guard?.mode === 'enforce' || (arrival.isWrite && isSiteHost(url)))) {
       res.writeHead(403, { 'content-type': 'application/json', connection: 'close' }).end(JSON.stringify({ error: 'audit log full' }))
       return
     }
@@ -1096,7 +1114,7 @@ export function startProxy(
       }, reservation)
     }
 
-    let blocked = check(url) ?? (guard && activeUpstreams.size >= 256 ? 'proxy full' : undefined)
+    let blocked = check(url) ?? (atCapacity() ? 'proxy full' : undefined)
     if (!blocked && guard?.mode === 'enforce' && !guard.manual) {
       blocked = 'guard: unsupported'
       guardLog = report(startMs, 'unsupported')
@@ -1106,7 +1124,7 @@ export function startProxy(
       socket.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n')
       return
     }
-    if (!reservation.tryReserve(arrival.isWrite && isSiteHost(url))) {
+    if (!reservation.tryReserve(guard?.mode === 'enforce' || (arrival.isWrite && isSiteHost(url)))) {
       life = 'done'
       const fullJson = JSON.stringify({ error: 'audit log full' })
       socket.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(fullJson)}\r\nconnection: close\r\n\r\n${fullJson}`)
@@ -1148,7 +1166,7 @@ export function startProxy(
     activeUpstreams.add(up)
     const destroyUp = () => up.destroy()
     up.on('error', e => {
-      settle({ status: 502, error: e.message, dispatch: 'dispatched' })
+      settle({ status: 502, error: e.message, dispatch: guard ? 'unknown' : 'dispatched' })
       if (!socket.destroyed) socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
     })
     up.on('close', () => { activeUpstreams.delete(up); socket.off('close', destroyUp) })
@@ -1179,15 +1197,7 @@ export function startProxy(
     up.end()
   }
 
-  const handleContinue = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (closed()) {
-      res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: session sealed\n')
-      return
-    }
-    const url = urlOf(req)
-    if (!check(url)) res.writeContinue()
-    forward(req, res)
-  }
+  const handleContinue = (req: http.IncomingMessage, res: http.ServerResponse) => forward(req, res, true)
 
   const handleExpectation = (req: http.IncomingMessage, res: http.ServerResponse) => {
     const ctx = captureArrival(req, false)
