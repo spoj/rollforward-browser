@@ -132,7 +132,7 @@ test('guard holds every method before CONNECT, sends only scrubbed evidence and 
   const vault = new SecretVault()
   vault.addTrustedHeader('pinpoint')
   const { sendReq, connects, upstreamHits, log } = await setupHarness(t, { guard, vault }, { siteName: 'catalog' })
-  const body = '{ "card": "pinpoint", "password":"forgotten", "qty":17, "echo":"neither nopublish" }'
+  const body = '{ "action":"save", "qty":17 }'
   const send = () => sendReq('POST', '/update', {
     'content-type': 'application/json', authorization: 'Bearer nopublish', cookie: 'a=neither',
     referer: 'https://t.example/previous?msg=onlyhere',
@@ -167,6 +167,59 @@ test('guard holds every method before CONNECT, sends only scrubbed evidence and 
   assert.equal(entries[0].dispatch, 'dispatched')
   assert.ok(entries.slice(1).every(e => e.dispatch === 'not_dispatched' && e.guard?.result === 'deny' && e.blocked))
   assert.doesNotMatch(JSON.stringify(log), /pinpoint|forgotten|hidevalue|nopublish|neither|onlyhere/)
+})
+
+test('only exact typed form and JSON bodies qualify as protected evidence', async t => {
+  const form = 'application/x-www-form-urlencoded'
+  const json = 'application/json'
+  const rejected: [string, string, Record<string, string>?][] = [
+    [json, '{"id":9007199254740993}'], [json, '{"id":9007199254740992}'],
+    [json, '{"id":0.9999999999999999999}'], [json, '{"id":1e600}'],
+    [json, '{"id":-0}'], [json, '{"total":100.00}'], [json, '{"id":20,"id":55}'],
+    [json, '{"name":"no","Name":"yes"}'], [json, '{"password":"forgotten","qty":17}'],
+    [json, '{"card":"pinpoint"}'], [json, '{"echo":"nopublish neither"}'],
+    [json, '{"payload":"https://site.test/otp/123456?item=private"}'], [json, '{"payload":"abc?qty=10"}'],
+    [json, '{"payload":"%252Fcredential%253Dhidden"}'], [json, '[{"id":12345678987654321}]'],
+    [form, 'action=save%26currency%3DCNY'], [form, 'item=A%2BB'], [form, 'a=b=c'],
+    [form, 'item=1&ITEM=2'], [form, 'item=1&i%74em=2'], [form, 'item[]=1'],
+    [form, 'item=1%2526other%253D2'], [form, 'item=%ZZ'], [form, 'item=%FF'],
+    [form, '?action=save'], [form, 'a=1&&b=2'], [form, 'a=one;a=two'],
+    [form, 'url=https%3A%2F%2Fother.test%2Faccount%3Fname%3Ddemo'],
+    [form, 'next=%2Fotp%2F654321'], [form, 'item=%7B%22id%22%3A9007199254740993%7D'],
+    ['', 'private-body'], ['text/plain', '{"act":"private-body"}'], ['text/xml', '<v>private-body</v>'],
+    ['application/unknown', 'private-body'], [form + '; charset=iso-8859-1', 'item=private-body'],
+    [form, 'item=private-body', { 'content-encoding': 'unrecognized' }],
+    [form, 'item=private-body', { 'transfer-encoding': 'chunked' }],
+  ]
+  for (const mode of ['observe', 'enforce'] as const) {
+    const guard = new Guard(mode)
+    const vault = new SecretVault()
+    vault.addTrustedHeader('pinpoint')
+    const { sendReq, log, upstreamHits } = await setupHarness(t, { guard, vault })
+    for (const [type, body, extra] of rejected) {
+      const res = await sendReq('POST', '/write', {
+        ...(type && { 'content-type': type }), cookie: 'a=neither', authorization: 'Bearer nopublish', ...extra,
+      }, body)
+      assert.equal(res.status, mode === 'observe' ? 200 : 403)
+      const row = log.at(-1) as V2Entry
+      assert.equal(row.guard?.result, 'unsupported', body)
+      assert.equal(row.bodyPreview, undefined, body)
+    }
+    assert.equal(upstreamHits.length, mode === 'observe' ? rejected.length : 0)
+    assert.doesNotMatch(JSON.stringify(log), /pinpoint|forgotten|nopublish|neither|private-body|654321/)
+    for (const [type, body, preview] of [
+      [form + ';charset=UTF-8', 'action=Save&name=North+Co&total=100.00', 'action=Save&name=North Co&total=100.00'],
+      [form, 'currency=%55SD&label=%E4%BA%8C', 'currency=USD&label=二'],
+      [json, '{ "items":[{"id":"9007199254740993","qty":10.25}], "ok":true }', '{"items":[{"id":"9007199254740993","qty":10.25}],"ok":true}'],
+    ]) {
+      const pending = sendReq('POST', '/write', { 'content-type': type }, body)
+      const offer = await nextOffer(guard)
+      assert.equal(offer.request.bodyPreview, preview)
+      assert.equal(guard.answer(offer.id, 'allow'), true)
+      assert.equal((await pending).status, 200)
+      assert.equal(upstreamHits.at(-1)!.body.toString(), body)
+    }
+  }
 })
 
 test('guarded URLs and referrers never export credentials or opaque query and path data', async t => {
@@ -359,7 +412,7 @@ test('guard discards captures and outstanding offers on handover; manual remains
   const { sendReq, sockPath, log, upstreamHits, proxy } = await setupHarness(t, { guard })
   const slow = http.request({ socketPath: sockPath, method: 'POST', path: 'http://t.example/before', headers: { 'content-length': '5' } })
   slow.write('xy')
-  const pending = sendReq('POST', '/pending', {}, 'act')
+  const pending = sendReq('POST', '/pending', { 'content-type': 'application/json' }, '{"do":"act"}')
   const { id } = await nextOffer(guard)
   const slowResponse = once(slow, 'response')
   guard.takeover()

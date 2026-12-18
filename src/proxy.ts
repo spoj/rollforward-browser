@@ -13,7 +13,7 @@ import {
 } from './shared/hosts.ts'
 import { page } from './page.ts'
 import { Guard, HOLD_MS, type GuardLog } from './guard.ts'
-import { guardedTarget } from './guard-evidence.ts'
+import { exactPreview, guardedTarget } from './guard-evidence.ts'
 import {
   DESC_V,
   EXTRACTOR_V,
@@ -242,7 +242,6 @@ const ALLOWED_FETCH_DESTS = new Set([
   'serviceworker', 'sharedworker', 'style', 'track', 'video', 'webidentity', 'worker', 'xslt',
 ])
 
-const INSPECTABLE_BODY_TYPE = /^(?:text\/plain|application\/x-www-form-urlencoded|(?:application|text)\/(?:[\w.+-]+\+)?(?:json|xml))$/
 const MAX_ENTRY_BYTES = 12 * 1024
 const MAX_PREVIEW_BYTES_PER_SESSION = 256 * 1024
 const MAX_PAGE_BYTES = 4 * 1024 * 1024
@@ -547,6 +546,12 @@ export function startProxy(
   const scrubProjection = <T extends SafeRequestProjection>(draft: T, used: number) => {
     const scrubbed = scrubDeep(draft, vault, { skipTopLevelKeys: true })
     let pBytes = 0
+    if (guard && scrubbed.bodyPreview !== draft.bodyPreview) {
+      // A vault match can also appear after projection (for instance in
+      // a JSON number). Never send or retain a partially substituted value.
+      delete scrubbed.bodyPreview
+      scrubbed.completeness = { ...draft.completeness, extract: 'opaque', reasons: ['withheld'] }
+    }
     if (typeof scrubbed.bodyPreview === 'string') {
       const capped = scrubbed.reqTrunc
         ? truncateUtf8HeadTail(scrubbed.bodyPreview, 2048, 2045, 0)
@@ -571,7 +576,11 @@ export function startProxy(
   }
 
   const forGuard = (safe: SafeRequestProjection) => {
+    if (safe.kind !== 'http' || !safe.bodyComplete || !safe.decodeComplete || safe.live ||
+        safe.overrideInvalid || safe.overrideDowngrade || safe.dupKeys || safe.reqTrunc || safe.reqOmitted ||
+        (safe.isWrite && safe.completeness.extract !== 'complete')) return
     const { scrubbed, pBytes } = scrubProjection({ ...safe }, offeredPreviewBytes)
+    if (scrubbed.bodyPreview !== safe.bodyPreview || scrubbed.url !== safe.url) return
     offeredPreviewBytes += pBytes
     // The target is caller-supplied catalog metadata, not a page value.
     scrubbed.target = safe.target
@@ -732,6 +741,16 @@ export function startProxy(
       }
     }
 
+    const unsupported = (): SafeRequestProjection => ({
+      ...base, prefixBytes: 0, bodyComplete: false, decodeComplete: false,
+      completeness: { transport, decode: 'none', extract: 'opaque', reasons: ['unsupported-body'] }, actions: [],
+    })
+    if (guard && kind === 'http' && (transport !== 'complete' || !bodyComplete ||
+        req.headers['transfer-encoding'] !== undefined || req.headers.trailer !== undefined ||
+        req.rawTrailers.length || req.headersDistinct['content-type']?.length > 1 ||
+        (hdrs['content-encoding'] !== undefined && hdrs['content-encoding'] !== 'identity') ||
+        (arrival.declaredBytes ?? 0) !== prefixBuf.length)) return unsupported()
+
     const reqType = normalizeContentType(typeof hdrs['content-type'] === 'string' ? hdrs['content-type'] : undefined)
     const liveOrChanged = liveAtStart || isLiveNow() || (genAtStart !== undefined && liveGen?.() !== genAtStart)
     const decodeRes = kind === 'http' && prefixBuf.length > 0 && !liveOrChanged && !arrival.isAuth
@@ -767,6 +786,10 @@ export function startProxy(
       ? extracted.bodyPreview
       : undefined
 
+    if (guard && prefixBuf.length && (extracted.dupKeys || extracted.reqTrunc || extracted.reqOmitted ||
+        extracted.completeness.extract !== 'complete' || arrival.sem.invalidOrConflictingOverride ||
+        arrival.sem.attemptedDowngrade || !exactPreview(prefixBuf, hdrs['content-type'], bodyPreview))) return unsupported()
+
     return {
       ...base,
       ...(reqType && { reqType }),
@@ -789,8 +812,9 @@ export function startProxy(
   })
 
   const observeProjection = (guard: Guard, safe: SafeRequestProjection, startMs: number) => {
-    const slot = safe.decodeComplete && !safe.reqOmitted ? guard.begin(startMs) : undefined
-    return slot?.offer(forGuard(safe)) ? report(startMs, 'observe', slot.id) : report(startMs, 'unsupported')
+    const request = forGuard(safe)
+    const slot = request && guard.begin(startMs)
+    return slot && slot.offer(request) ? report(startMs, 'observe', slot.id) : report(startMs, 'unsupported')
   }
 
   // Enforce never pipes the request. Only fixed-size messages fit the contract;
@@ -853,12 +877,7 @@ export function startProxy(
         hasBody: len > 0, transport: 'complete', bodyComplete: true,
       })
       const request = forGuard(safe)
-      if (len > 0 && (!request.bodyPreview || request.bodyPreview.includes('…') ||
-          (request.reqType && !INSPECTABLE_BODY_TYPE.test(request.reqType)))) return slot.reject()
-      if (!request.decodeComplete || request.live || request.overrideInvalid || request.overrideDowngrade ||
-          request.url.includes('…') || request.path.includes('…') || request.authority.includes('…') ||
-          request.dupKeys || request.reqTrunc || request.reqOmitted ||
-          (request.isWrite && request.completeness.extract !== 'complete')) return slot.reject()
+      if (!request) return slot.reject()
       slot.offer(request)
     }
     bytes = Buffer.alloc(len)

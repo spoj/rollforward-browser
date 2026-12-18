@@ -133,7 +133,7 @@ test('registration precedes navigation; redirects require a fresh answer; seal c
   assert.deepEqual(hits, ['/first', '/ready'])
   const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${root}/cdp`, { headers })
   const page = browser.contexts()[0].pages()[0]
-  const post = () => page.evaluate(async () => (await fetch('/change', { method: 'POST', body: 'item=update' })).status)
+  const post = () => page.evaluate(async () => (await fetch('/change', { method: 'POST', body: new URLSearchParams({ item: 'update' }) })).status)
   const duplicate = post()
   const firstPost = await poll(root)
   const ambiguous = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -210,7 +210,7 @@ test('manual control ends the agent, keeps the same page and site limits, and se
   assert.equal((await api('GET', root + '/view/activity')).body.live, false)
   const viewer = await api('GET', root + '/view')
   assert.match(viewer.body, /const guarded = true/)
-  const pending = agentPage.evaluate(() => fetch('/held', { method: 'POST', body: 'first' })).catch(() => {})
+  const pending = agentPage.evaluate(() => fetch('/held', { method: 'POST', body: new URLSearchParams({ step: 'first' }) })).catch(() => {})
   const { id } = await poll(root)
   const driver = await connect('/view/drive')
   await pending
