@@ -54,6 +54,31 @@ test('WsFrameParser handles 1-byte splits, FIN=0 fragmentation with interleaved 
   assert.equal(msgs[1].head.length, 65_536)
 })
 
+test('driver heartbeat reads split masked pong without disturbing commands or splicing into screen data', () => {
+  const pongs: Buffer[] = []
+  const nonce = crypto.randomBytes(16)
+  const client = new WsFrameParser(m => assert.equal(m.head.toString(), 'ab'), assert.fail)
+  client.onPong = payload => pongs.push(payload)
+  const data = Buffer.concat([
+    encodeWsFrame(Buffer.from('a'), { fin: false }),
+    encodeWsFrame(nonce, { opcode: 0xa }),
+    encodeWsFrame(Buffer.from('b'), { opcode: 0x0 }),
+  ])
+  for (const byte of data) client.feed(Buffer.from([byte]))
+  assert.deepEqual(pongs, [nonce])
+
+  const upstream = new WsFrameParser(m => assert.equal(m.head.length, 0), assert.fail, 0, true)
+  for (const size of [50, 255, 100_000]) {
+    const frame = encodeWsFrame(Buffer.alloc(size), { mask: false })
+    upstream.feed(frame.subarray(0, 1))
+    assert.equal(upstream.atBoundary, false)
+    upstream.feed(frame.subarray(1, -1))
+    assert.equal(upstream.atBoundary, false)
+    upstream.feed(frame.subarray(-1))
+    assert.equal(upstream.atBoundary, true)
+  }
+})
+
 test('CDP tap fails closed via onError on protocol violations and bounds oversized frames uniformly', () => {
   const tap = new CdpSessionTap({ isLive: () => false })
   const errors: string[] = []

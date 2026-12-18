@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -277,6 +278,36 @@ test('guarded drive refuses an in-progress file operation; abrupt disconnect is 
   await t.waitFor(async () => assert.equal((await api('GET', root + '/view')).status, 410))
   assert.equal((await upgrade(root + '/cdp')).status, 404)
   await api('DELETE', root + '?sealed=1')
+})
+
+test('only the current driver pong can renew a manual session', async () => {
+  const root = await ready()
+  const driver = await upgrade(root + '/view/drive')
+  assert.equal(driver.status, 101)
+  const sock = driver.socket!
+  const stale = Buffer.from([0x8a, 0x90, 1, 2, 3, 4, ...Buffer.alloc(16)])
+  let receivedPing = false
+  sock.on('data', (chunk: Buffer) => {
+    if (chunk[0] === 0x89) receivedPing = true
+    if (!sock.destroyed) sock.write(stale)
+  })
+  try {
+    await once(sock, 'end', { signal: AbortSignal.timeout(7000) })
+    assert.equal(receivedPing, true)
+    assert.equal((await api('GET', root + '/view')).status, 410)
+    assert.equal((await api('DELETE', root)).body.state, null)
+  } finally {
+    sock.destroy()
+  }
+})
+
+test('an idle browser client answering WebSocket pings keeps manual control', async () => {
+  const root = await ready()
+  const driver = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${root}/view/drive`, { headers })
+  await delay(5500)
+  assert.equal(driver.isConnected(), true)
+  assert.equal(await driver.contexts()[0].pages()[0].title(), 'Local')
+  assert.equal((await api('DELETE', root)).body.state, null)
 })
 
 test('pending CDP opens are fenced on both sides; a failed upstream handshake grants no bypass', async t => {

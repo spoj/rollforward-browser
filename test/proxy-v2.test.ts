@@ -261,6 +261,26 @@ test('guard deadline covers capture and polling, even when timers cannot run bef
   assert.equal(connects.length, 0)
 })
 
+test('session and manual lease expiry fence the proxy even before delayed timer callbacks', async t => {
+  const guard = new Guard('enforce')
+  const { sendReq, connects } = await setupHarness(t, { guard })
+  guard.setLifetime(1_000)
+  const pending = sendReq('GET', '/ttl')
+  const { id } = await nextOffer(guard)
+  const drive = new Guard('enforce')
+  const manual = await setupHarness(t, { guard: drive })
+  drive.takeover()
+  const now = performance.now()
+  const clock = t.mock.method(performance, 'now', () => now + 1_100)
+  assert.equal(guard.answer(id, 'allow'), false)
+  assert.equal((await pending).status, 403)
+  clock.mock.mockImplementation(() => now + 5_100)
+  assert.equal(drive.renewDriver(), false)
+  assert.equal((await manual.sendReq('GET', '/background')).status, 503)
+  clock.mock.restore()
+  assert.equal(connects.length + manual.connects.length, 0)
+})
+
 test('guard discards captures and outstanding offers on handover; manual remains private and bounded to the site', async t => {
   const guard = new Guard('enforce')
   const { sendReq, sockPath, log, upstreamHits, proxy } = await setupHarness(t, { guard })

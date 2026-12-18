@@ -7,6 +7,7 @@ import { domainToASCII } from 'node:url'
 import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
 import { Guard } from './guard.ts'
+import { WsFrameParser } from './cdp-tap.ts'
 import { scanJsonDuplicateKeys } from './redact.ts'
 import { ByteBudget, type AuditV2Config, type Site, type V2Entry } from './proxy.ts'
 import {
@@ -246,6 +247,9 @@ async function open(spec: any, client: typeof clients[number], version: 3 | 4 | 
         Object.entries(site.headers).some(([k, v]) => typeof v !== 'string' || /^(content-length|transfer-encoding|trailer)$/i.test(k)))) {
       throw fail(400, 'invalid site headers')
     }
+    if (spec.ttl_s !== undefined && (!Number.isFinite(spec.ttl_s) || spec.ttl_s <= 0 || spec.ttl_s * 1000 > 2_147_483_647)) {
+      throw fail(400, 'invalid ttl_s')
+    }
     guard = new Guard(g.mode)
   } else if (spec.guard !== undefined) {
     throw fail(400, 'guard requires /v5/sessions')
@@ -320,6 +324,7 @@ async function open(spec: any, client: typeof clients[number], version: 3 | 4 | 
   }
   const ttl = (spec.ttl_s ?? 3600) * 1000
   s.expires = Date.now() + ttl
+  guard?.setLifetime(ttl)
   enter(s, 'active', setTimeout(() => {
     s.timer = undefined
     if (s.audit) {
@@ -427,7 +432,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   }
 
   // ---- Active-session-only routes ----
-  if (s.phase !== 'active') throw fail(410, 'session closed')
+  if (s.phase !== 'active' || s.guard?.expired) throw fail(410, 'session closed')
 
   if (rest === '/guard' || rest === '/guard/start') return guardRoute(s, rest, req, res)
   if (!s.navigationReady) throw fail(409, 'initial navigation required')
@@ -613,9 +618,11 @@ function guardedDrive(s: Session, socket: net.Socket, up: net.Socket, key: strin
   for (const end of s.agentSockets) end.destroy()
   guard.cancelAll()
 
+  let heartbeat: NodeJS.Timeout | undefined
   const finish = () => {
     if (s.driver !== socket) return
     clearTimeout(timer)
+    clearInterval(heartbeat)
     s.driver = undefined
     if (guard.manual) {
       s.onDriverEnd()
@@ -635,7 +642,7 @@ function guardedDrive(s: Session, socket: net.Socket, up: net.Socket, key: strin
   socket.on('data', finish) // no command before the upgrade
   let buf = Buffer.alloc(0)
   const active = () => !shuttingDown && s.phase === 'active' && s.driver === socket &&
-    !guard.stopped && !socket.destroyed && !up.destroyed && !socket.readableEnded && !up.readableEnded
+    !guard.stopped && !guard.expired && !socket.destroyed && !up.destroyed && !socket.readableEnded && !up.readableEnded
   const handshake = (data: Buffer) => {
     buf = Buffer.concat([buf, data])
     const end = buf.indexOf('\r\n\r\n')
@@ -655,7 +662,34 @@ function guardedDrive(s: Session, socket: net.Socket, up: net.Socket, key: strin
       guard.takeover()
       s.onDriverStart()
       clearTimeout(timer)
-      const tap = s.cdpTap.attachConnection({ live: true, onError: finish, onCloseFrame: finish })
+      // A dead or frozen relay may never send FIN. Require a fresh, masked
+      // pong from the far side; ordinary CDP traffic cannot extend the lease.
+      // Chromium writes arbitrary chunks: never splice a ping into a frame.
+      const frames = new WsFrameParser(() => {}, finish, 0, true)
+      frames.onCloseFrame = finish
+      frames.feed(buf.subarray(end + 4))
+      if (!active()) return finish()
+      let nonce: Buffer | undefined
+      let nextPing = performance.now() + 1000
+      const pulse = () => {
+        if (!active()) return finish()
+        if (!nonce && frames.atBoundary && performance.now() >= nextPing) {
+          nonce = crypto.randomBytes(16)
+          socket.write(Buffer.concat([Buffer.from([0x89, nonce.length]), nonce]))
+        }
+      }
+      const onPong = (payload: Buffer) => {
+        if (!nonce || !payload.equals(nonce)) return
+        if (!guard.renewDriver()) return finish()
+        nonce = undefined
+        nextPing = performance.now() + 1000
+      }
+      heartbeat = setInterval(pulse, 200)
+      up.on('data', (chunk: Buffer) => {
+        frames.feed(chunk)
+        if (!nonce && frames.atBoundary && performance.now() >= nextPing) queueMicrotask(pulse)
+      })
+      const tap = s.cdpTap.attachConnection({ live: true, onError: finish, onCloseFrame: finish, onPong })
       socket.on('close', () => tap.close())
       socket.on('data', (chunk: Buffer) => tap.feed(chunk))
       socket.pipe(up)
@@ -684,7 +718,7 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
   const tapExternalCdp = rest === '/cdp' && !isInternalPw
   const tapDriveVault = rest === '/view/drive'
   const exclusive = s.guard && tapDriveVault
-  if ((!isInternalPw && !s.navigationReady) ||
+  if (s.guard?.expired || (!isInternalPw && !s.navigationReady) ||
       (rest !== '/view/watch' && (s.driver || s.guard?.manual)) || (exclusive && s.agentOperations)) {
     return socket.end('HTTP/1.1 409 Conflict\r\nconnection: close\r\n\r\n')
   }

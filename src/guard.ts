@@ -6,6 +6,7 @@ type Resolution = 'allow' | 'deny' | 'timeout' | 'cancelled' | 'unsupported'
 export type GuardLog = { mode: GuardMode; id?: string; result: Resolution | 'observe' | 'manual'; ms: number }
 
 export const HOLD_MS = 2_000
+const DRIVER_LEASE_MS = 5_000
 const MAX_PENDING = 64
 const MAX_PROJECTION_BYTES = 12 * 1024
 
@@ -27,6 +28,8 @@ export class Guard {
   private phase: 'agent' | 'manual' | 'stopped' = 'agent'
   private epoch = 0
   private handedOff = false
+  private expiresAt = Infinity
+  private driverUntil = Infinity
 
   constructor(mode: GuardMode) {
     if (mode !== 'enforce' && mode !== 'observe') throw new Error('invalid guard mode')
@@ -37,6 +40,17 @@ export class Guard {
   get wasManual() { return this.handedOff }
   get stopped() { return this.phase === 'stopped' }
   get generation() { return this.epoch }
+  get expired() { return performance.now() >= Math.min(this.expiresAt, this.driverUntil) }
+
+  setLifetime(ms: number) {
+    this.expiresAt = performance.now() + ms
+  }
+
+  renewDriver() {
+    if (!this.manual || this.expired) return false
+    this.driverUntil = performance.now() + DRIVER_LEASE_MS
+    return true
+  }
 
   cancelAll() {
     this.epoch++
@@ -48,6 +62,7 @@ export class Guard {
     this.cancelAll()
     this.handedOff = true
     this.phase = 'manual'
+    this.driverUntil = performance.now() + DRIVER_LEASE_MS
     this.wake?.()
   }
 
@@ -58,7 +73,7 @@ export class Guard {
   }
 
   begin(start: number, done?: (result: Resolution, id: string) => boolean) {
-    if (this.phase !== 'agent' || this.pending.size >= MAX_PENDING) return
+    if (this.phase !== 'agent' || this.expired || this.pending.size >= MAX_PENDING) return
     const id = randomBytes(16).toString('hex')
     const finish = (result: Resolution) => {
       if (!this.pending.delete(id)) return false
@@ -132,6 +147,10 @@ export class Guard {
   answer(id: string, action: 'allow' | 'deny'): boolean {
     const item = this.pending.get(id)
     if (!item?.delivered || this.phase !== 'agent') return false
+    if (this.expired) {
+      item.finish('cancelled')
+      return false
+    }
     if (performance.now() - item.start >= HOLD_MS) {
       item.finish('timeout')
       return false

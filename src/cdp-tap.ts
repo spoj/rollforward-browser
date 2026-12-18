@@ -88,8 +88,12 @@ export class WsFrameParser {
   private onMessage: (msg: ParsedWsMessage) => void
   private onError: (reason: string) => void
   onCloseFrame?: () => void
+  onPong?: (payload: Buffer) => void
+  private pong?: Buffer
+  private serverFrames: boolean
 
-  constructor(onMessage: (msg: ParsedWsMessage) => void, onError: (reason: string) => void, maxHead = MAX_MSG_HEAD) {
+  constructor(onMessage: (msg: ParsedWsMessage) => void, onError: (reason: string) => void, maxHead = MAX_MSG_HEAD, serverFrames = false) {
+    this.serverFrames = serverFrames
     this.onMessage = onMessage
     this.onError = onError
     this.maxHead = maxHead
@@ -113,8 +117,19 @@ export class WsFrameParser {
     this.resetMsg()
   }
 
+  get atBoundary() { return !this.failed && this.state === 'hdr2' && this.hdrPos === 0 }
+
+  private haveLength(len: number) {
+    this.framePayloadRem = len
+    if (this.serverFrames) return this.startPayload()
+    this.state = 'mask'
+    this.hdrPos = 0
+    this.hdrNeed = 4
+  }
+
   private startPayload() {
     if (this.frameIsControl) {
+      if (this.frameOpcode === 0xa && this.onPong && this.framePayloadRem) this.pong = Buffer.alloc(this.framePayloadRem)
       this.state = this.framePayloadRem === 0 ? 'hdr2' : 'payload'
       if (this.state === 'hdr2') { this.hdrPos = 0; this.hdrNeed = 2 }
       return
@@ -134,6 +149,10 @@ export class WsFrameParser {
   }
 
   private finishFrame() {
+    if (this.pong) {
+      this.onPong?.(this.pong)
+      this.pong = undefined
+    }
     if (!this.frameIsControl && this.frameFin) {
       const msg: ParsedWsMessage = {
         opcode: this.msgOpcode,
@@ -173,7 +192,7 @@ export class WsFrameParser {
           const masked = (b1 & 0x80) !== 0
           const len7 = b1 & 0x7f
           if (rsv !== 0) return this.fail(`non-zero RSV bits: 0x${rsv.toString(16)}`)
-          if (!masked) return this.fail('unmasked client frame')
+          if (masked === this.serverFrames) return this.fail(masked ? 'masked server frame' : 'unmasked client frame')
           if (this.frameOpcode === 0x8 && this.onCloseFrame) {
             this.failed = true
             this.onCloseFrame()
@@ -184,8 +203,7 @@ export class WsFrameParser {
           if (this.frameIsControl && !this.frameFin) return this.fail('fragmented control frame')
           if (len7 < 126) {
             if (this.frameIsControl && len7 > MAX_CONTROL_LEN) return this.fail(`control frame too large: ${len7}`)
-            this.framePayloadRem = len7
-            this.state = 'mask'; this.hdrPos = 0; this.hdrNeed = 4
+            this.haveLength(len7)
           } else if (len7 === 126) {
             if (this.frameIsControl) return this.fail('control frame too large')
             this.state = 'len16'; this.hdrPos = 0; this.hdrNeed = 2
@@ -194,13 +212,11 @@ export class WsFrameParser {
             this.state = 'len64'; this.hdrPos = 0; this.hdrNeed = 8
           }
         } else if (this.state === 'len16') {
-          this.framePayloadRem = this.hdrBuf.readUInt16BE(0)
-          this.state = 'mask'; this.hdrPos = 0; this.hdrNeed = 4
+          this.haveLength(this.hdrBuf.readUInt16BE(0))
         } else if (this.state === 'len64') {
           const big = this.hdrBuf.readBigUInt64BE(0)
           if ((this.hdrBuf[0] & 0x80) !== 0 || big > BigInt(MAX_FRAME_LEN)) return this.fail('64-bit frame length overflow')
-          this.framePayloadRem = Number(big)
-          this.state = 'mask'; this.hdrPos = 0; this.hdrNeed = 4
+          this.haveLength(Number(big))
         } else {
           this.hdrBuf.copy(this.maskKey, 0, 0, 4)
           this.maskPos = 0
@@ -208,7 +224,10 @@ export class WsFrameParser {
         }
       } else {
         const avail = Math.min(this.framePayloadRem, len - off)
-        if (!this.frameIsControl) {
+        if (this.pong) {
+          const start = this.pong.length - this.framePayloadRem
+          for (let i = 0; i < avail; i++) this.pong[start + i] = chunk[off + i] ^ this.maskKey[(this.maskPos + i) & 3]
+        } else if (!this.frameIsControl) {
           const headRoom = this.maxHead - this.msgHeadLen
           const unmaskLen = Math.min(avail, headRoom)
           if (unmaskLen > 0) {
@@ -462,7 +481,7 @@ export class CdpSessionTap {
     this.appendRecord(rec)
   }
 
-  attachConnection(connOpts?: { live?: boolean; driveVault?: boolean; onCloseFrame?: () => void; onError?: (reason: string) => void }): { feed: (chunk: Buffer) => void; close: () => void } {
+  attachConnection(connOpts?: { live?: boolean; driveVault?: boolean; onCloseFrame?: () => void; onPong?: (payload: Buffer) => void; onError?: (reason: string) => void }): { feed: (chunk: Buffer) => void; close: () => void } {
     const conn = ++this.connSeq
     const forceLive = connOpts?.live === true
     const driveBuf = connOpts?.driveVault && this.opts.vault ? this.opts.vault.createDriveBuffer() : undefined
@@ -517,6 +536,7 @@ export class CdpSessionTap {
       reason => failConn(reason),
     )
     parser.onCloseFrame = connOpts?.onCloseFrame
+    parser.onPong = connOpts?.onPong
 
     return {
       feed: (chunk: Buffer) => {

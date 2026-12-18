@@ -333,6 +333,7 @@ export function startProxy(
   let incompleteAtSeal = 0
   let droppedLateOutcomes = 0
   let gate: 'open' | 'stopped' | 'sealed' = 'open'
+  const closed = () => gate !== 'open' || guard?.stopped || guard?.expired
   const activeUpstreams = new Set<http.ClientRequest | net.Socket>()
   const activeTunnels = new Set<net.Socket>()
   const activeUpgradeSockets = new Set<net.Socket>()
@@ -390,7 +391,7 @@ export function startProxy(
     const proxyIp = proxy.hostname.replace(/^\[(.*)\]$/, '$1')
     const proxyServername = net.isIP(proxyIp) ? '' : proxy.hostname
     for (const [protocol, agent] of Object.entries(agents[2])) agent.createConnection = (connOpts, cb) => {
-      if (gate !== 'open') {
+      if (closed()) {
         cb(new Error('rollforward-browser: session sealed'))
         return
       }
@@ -416,7 +417,7 @@ export function startProxy(
       connect.on('connect', (res, socket, head) => {
         clearTimeout(timer)
         cleanupConnect()
-        if (gate !== 'open') {
+        if (closed()) {
           socket.on('error', () => socket.destroy())
           socket.destroy()
           finish(new Error('rollforward-browser: session sealed'))
@@ -803,12 +804,13 @@ export function startProxy(
       req.off('error', cancel)
       res.off('close', cancel)
       if (result !== 'allow') return refuse(result, id)
-      if (gate !== 'open' || hosts !== site.hosts || guard.generation !== ctx.generation || !bytes || !safe ||
+      if (closed() || hosts !== site.hosts || guard.generation !== ctx.generation || !bytes || !safe ||
           !req.complete || req.socket.destroyed || res.destroyed || isLiveNow()) return refuse('cancelled', id)
       const blocked = check(url)
       if (blocked) return refuse('cancelled', id, blocked)
       if (performance.now() - startMs >= HOLD_MS) return refuse('timeout', id)
-      if (dispatch(ctx, res, reservation, { bytes, safe, log: report(startMs, 'allow', id) }) === false) return refuse('timeout', id)
+      const sent = dispatch(ctx, res, reservation, { bytes, safe, log: report(startMs, 'allow', id) })
+      if (sent === false) return refuse(closed() ? 'cancelled' : 'timeout', id)
       return true
     })
     if (!slot) {
@@ -844,7 +846,7 @@ export function startProxy(
   }
 
   const forward = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (gate !== 'open' || guard?.stopped) {
+    if (closed()) {
       res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: session sealed\n')
       return
     }
@@ -1000,10 +1002,13 @@ export function startProxy(
       })
     }
     let up: http.ClientRequest
-    if (held && performance.now() - startMs >= HOLD_MS) {
+    if (closed() || (held && performance.now() - startMs >= HOLD_MS)) {
       clearTimeout(streamTimer)
       activeInFlight.delete(seq)
-      return false
+      if (held) return false
+      appendV2Entry({ ...project(), status: 503, blocked: 'session closed', dispatch: 'not_dispatched',
+        guard: report(startMs, 'cancelled') }, reservation)
+      return res.writeHead(503, { connection: 'close' }).end()
     }
     try {
       up = (url!.protocol === 'https:' ? https : http).request(url!, outboundSnap!, respond)
@@ -1058,7 +1063,7 @@ export function startProxy(
 
   const forwardUpgrade = (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
     socket.on('error', () => socket.destroy())
-    if (gate !== 'open' || guard?.stopped) {
+    if (closed()) {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n')
       return
     }
@@ -1125,6 +1130,10 @@ export function startProxy(
       const slot = guard.begin(startMs)
       guardLog = slot?.offer(forGuard(safe)) ? report(startMs, 'observe', slot.id) : report(startMs, 'unsupported')
     }
+    if (closed()) {
+      settle({ status: 503, blocked: 'session closed' })
+      return socket.destroy()
+    }
     const uOpts = outboundSnap!
     uOpts.headers.connection = 'upgrade'
     uOpts.headers.upgrade = req.headers.upgrade
@@ -1146,7 +1155,7 @@ export function startProxy(
     socket.once('close', destroyUp)
     up.on('upgrade', (r, upSocket, upHead) => {
       upSocket.on('error', () => { upSocket.destroy(); socket.destroy() })
-      if (socket.destroyed || gate === 'sealed') {
+      if (socket.destroyed || closed()) {
         upSocket.destroy()
         settle({ status: 101, dispatch: 'dispatched', incomplete: true })
         return
@@ -1171,7 +1180,7 @@ export function startProxy(
   }
 
   const handleContinue = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (gate !== 'open') {
+    if (closed()) {
       res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: session sealed\n')
       return
     }
@@ -1221,7 +1230,7 @@ export function startProxy(
   outer.on('checkExpectation', handleExpectation)
   outer.on('connect', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
     socket.on('error', () => socket.destroy())
-    if (gate !== 'open') {
+    if (closed()) {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n')
       return
     }
@@ -1229,7 +1238,7 @@ export function startProxy(
     socket.on('close', () => activeTunnels.delete(socket))
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
     const start = (first: Buffer) => {
-      if (gate !== 'open') return socket.destroy()
+      if (closed()) return socket.destroy()
       socket.pause()
       socket.unshift(first)
       const s = first[0] === 0x16 ? new tls.TLSSocket(socket, { isServer: true, secureContext, ALPNProtocols: ['http/1.1'] }) : plain(socket)
