@@ -6,7 +6,7 @@ import vm from 'node:vm'
 const html = fs.readFileSync(new URL('../src/view.html', import.meta.url), 'utf8')
 const script = html.match(/<script type="module">([\s\S]*)<\/script>/)![1]
 
-function boot(search = '') {
+function boot(search = '', guarded = false) {
   const sent: any[] = []
   let ws: any
   const buttons: any[] = []
@@ -15,6 +15,7 @@ function boot(search = '') {
     url: { value: '', disabled: false },
     tabs: { replaceChildren: (...els: any[]) => { buttons.length = 0; buttons.push(...els) } },
     drive: { textContent: '', hidden: false },
+    manual: { textContent: '', hidden: true },
     kb: { value: '', focus() {}, blur() {} },
     hud: { hidden: true, classList: { toggle() {} } },
     'hud-bar': { onclick: null },
@@ -57,7 +58,7 @@ function boot(search = '') {
     setTimeout: () => 1,
     clearTimeout: () => {},
   })
-  vm.runInContext(script, ctx)
+  vm.runInContext(guarded ? script.replace('const guarded = false', 'const guarded = true') : script, ctx)
   ws.readyState = FakeWS.OPEN
   ws.onopen()
   const recv = (m: any) => ws.onmessage({ data: JSON.stringify(m) })
@@ -68,6 +69,22 @@ function boot(search = '') {
   const flush = () => new Promise(r => setImmediate(r))
   return { sent, buttons, elements, getWs: () => ws, FakeWS, recv, ackAttach, flush }
 }
+
+test('guarded views require a click even on ?drive, explain the exception and never reconnect after manual', () => {
+  const { elements, getWs, FakeWS } = boot('?drive', true)
+  assert.match(getWs().url, /view\/watch$/)
+  assert.match(elements.manual.textContent, /background activity/)
+  assert.equal(elements.drive.hidden, false)
+  elements.drive.onclick()
+  const drive = getWs()
+  assert.match(drive.url, /view\/drive$/)
+  assert.match(elements.drive.textContent, /End manual/)
+  elements.drive.onclick()
+  assert.equal(drive.readyState, FakeWS.CLOSED)
+  assert.equal(elements.drive.disabled, true)
+  assert.equal(getWs(), drive)
+  assert.equal(boot('?watch', true).elements.drive.hidden, true)
+})
 
 test('watching auto-follows new tabs, respects manual pin, and falls back to newest tab on close', async () => {
   const { sent, buttons, recv, ackAttach, flush } = boot('?watch')

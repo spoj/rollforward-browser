@@ -202,6 +202,7 @@ export class BrowserSession {
       vault: this.vault,
       isLive: () => this.isLiveOrCooldown(),
       record: this.auditV2.cdp !== false,
+      privateLive: Boolean(this.guard),
       onFileUpload: () => this.scheduleShot(undefined, 'file-upload'),
     })
   }

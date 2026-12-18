@@ -129,6 +129,12 @@ Only use `POST /v5/sessions` for a protected run. Do not retry on an older route
 - **Observe:** traffic streams normally. The proxy offers the request at upload completion, not after receiving a response. No business verdict can block or release network traffic. Unsupported or late observations may be missing.
 - V2 HTTP rows include `guard: {mode, id?, result, ms}` (result: `allow`, `deny`, `timeout`, `cancelled`, `unsupported`, `observe` or `manual`). Check `dispatch` and status separately; an uncertain outcome requires reconciliation, not automatic resubmission.
 
+### Full manual control
+
+Only the authorized owner should be offered `view/drive`. The caller authenticates that person and must stop agent input and bind the handoff to the exact session. The guarded view requires an explicit click even with `?drive`. A new drive attempt fences the agent's CDP connections, including pending opens, and cancels holds. While a file transfer or other page operation is in progress the service instead returns 409. Only a successful upgrade enters manual mode.
+
+**Manual actions and page background activity on that same page skip business decisions.** This includes delayed work from scripts already running. Site restrictions still apply. No second driver, agent CDP, file operations, reload or other agent control is admitted. Watch-only connections still work. Manual traffic is excluded from guard offers and screenshots; the audit retains status and command kinds, not manual URLs, input or script fingerprints. Disconnecting ends the session, including on an abrupt disconnect. Drain and reconcile the session before opening a fresh protected browser. There is no return to agent control in this one.
+
 ## Notes for clients
 
 - Playwright's `page.request` / `context.request` run in the agent's own process, not in the browser: they would leave from the agent's sandbox, not through this proxy. To use the page's cookies, fetch inside the page: `page.evaluate(u => fetch(u).then(r => r.text()), url)`.

@@ -34,6 +34,7 @@
   <input id="url" disabled>
   <button id="drive">Take control</button>
 </div>
+<div id="manual" hidden style="padding: 0 8px 6px; color: #fb9"></div>
 <div id="screen"><img id="img" alt=""></div>
 <div id="hud" hidden>
   <div id="hud-bar">
@@ -50,7 +51,8 @@ const img = $('img'), url = $('url'), tabs = $('tabs'), driveButton = $('drive')
 const hud = $('hud'), hudBar = $('hud-bar'), hudSummary = $('hud-summary'), hudCounts = $('hud-counts'), hudToggle = $('hud-toggle'), hudList = $('hud-list')
 // ?drive starts the person in control, as for signing in; ?watch only watches, with no control to take.
 const params = new URLSearchParams(location.search)
-const initialDrive = params.has('drive')
+const guarded = false
+const initialDrive = !guarded && params.has('drive')
 let ws, nextId, pending, targets, current, session, meta, pinned = false, showGen = 0, driving = initialDrive, typed = ''
 
 const send = (method, params = {}, sessionId) => new Promise(resolve => {
@@ -71,6 +73,7 @@ function connect() {
   sock.onclose = () => {
     if (sock !== ws) return
     document.title = 'Live view (disconnected)'
+    if (guarded && driving) manualEnded()
   }
   sock.onmessage = e => {
     if (sock !== ws) return
@@ -100,7 +103,13 @@ function connect() {
   }
   document.body.classList.toggle('drive', driving)
   document.title = 'Live view (connecting)'
-  driveButton.textContent = driving ? 'Give back control' : 'Take control'
+  if (guarded && !params.has('watch')) {
+    driveButton.textContent = driving ? 'End manual session' : 'Take full manual control'
+    $('manual').hidden = false
+    $('manual').textContent = driving
+      ? 'Manual control: business checks are off for you and background activity. Site limits still apply.'
+      : 'Taking control disconnects the agent and turns off business checks, including for background activity. Ending control closes this browser.'
+  } else driveButton.textContent = driving ? 'Give back control' : 'Take control'
   url.disabled = !driving
   syncHudVisibility()
 }
@@ -273,7 +282,16 @@ url.onkeydown = e => {
   send('Page.navigate', { url: /^\w+:/.test(url.value) ? url.value : 'https://' + url.value }, session)
   kb.focus()
 }
+function manualEnded() {
+  driveButton.disabled = url.disabled = true
+  $('manual').textContent = 'Manual connection closed. Check the website before retrying any changes.'
+}
 driveButton.onclick = () => {
+  if (guarded && driving) {
+    ws.close()
+    manualEnded()
+    return
+  }
   driving = !driving
   kb.blur()
   if (ws) {

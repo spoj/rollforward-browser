@@ -87,6 +87,7 @@ export class WsFrameParser {
   private maxHead: number
   private onMessage: (msg: ParsedWsMessage) => void
   private onError: (reason: string) => void
+  onCloseFrame?: () => void
 
   constructor(onMessage: (msg: ParsedWsMessage) => void, onError: (reason: string) => void, maxHead = MAX_MSG_HEAD) {
     this.onMessage = onMessage
@@ -173,6 +174,11 @@ export class WsFrameParser {
           const len7 = b1 & 0x7f
           if (rsv !== 0) return this.fail(`non-zero RSV bits: 0x${rsv.toString(16)}`)
           if (!masked) return this.fail('unmasked client frame')
+          if (this.frameOpcode === 0x8 && this.onCloseFrame) {
+            this.failed = true
+            this.onCloseFrame()
+            return
+          }
           this.frameIsControl = this.frameOpcode >= 0x8
           if (this.frameOpcode > 0xa || (this.frameOpcode >= 0x3 && this.frameOpcode <= 0x7)) return this.fail(`invalid opcode: ${this.frameOpcode}`)
           if (this.frameIsControl && !this.frameFin) return this.fail('fragmented control frame')
@@ -293,6 +299,7 @@ export type CdpTapOptions = {
   maxEntries?: number
   record?: boolean
   onFileUpload?: () => void
+  privateLive?: boolean
 }
 
 export class CdpSessionTap {
@@ -385,7 +392,8 @@ export class CdpSessionTap {
       return
     }
 
-    const safeMethod = sanitizeCdpMethod(rawMethod)
+    const privateLive = live && this.opts.privateLive
+    const safeMethod = privateLive && !KNOWN_CDP_METHODS.has(rawMethod) ? '_unknown' : sanitizeCdpMethod(rawMethod)
     this.countMethod(rawMethod, safeMethod)
 
     // Routine high-frequency screencast acknowledgements and pointer movements are counted in methodCounts
@@ -394,6 +402,13 @@ export class CdpSessionTap {
       rawMethod === 'Page.screencastFrameAck' ||
       (rawMethod === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved')
     ) {
+      return
+    }
+
+    // A manual browser won't be handed back. Record the command kind, never
+    // the person's navigation, file names, session IDs or script fingerprints.
+    if (privateLive) {
+      this.appendRecord({ t: new Date().toISOString(), conn, method: safeMethod, live: true })
       return
     }
 
@@ -447,7 +462,7 @@ export class CdpSessionTap {
     this.appendRecord(rec)
   }
 
-  attachConnection(connOpts?: { live?: boolean; driveVault?: boolean; onError?: (reason: string) => void }): { feed: (chunk: Buffer) => void; close: () => void } {
+  attachConnection(connOpts?: { live?: boolean; driveVault?: boolean; onCloseFrame?: () => void; onError?: (reason: string) => void }): { feed: (chunk: Buffer) => void; close: () => void } {
     const conn = ++this.connSeq
     const forceLive = connOpts?.live === true
     const driveBuf = connOpts?.driveVault && this.opts.vault ? this.opts.vault.createDriveBuffer() : undefined
@@ -464,6 +479,10 @@ export class CdpSessionTap {
         if (this.sealed || connFailed) return
         if (msg.truncated) {
           if (!this.record) return
+          if (this.opts.privateLive && (forceLive || this.opts.isLive())) {
+            this.appendRecord({ t: new Date().toISOString(), conn, method: '_tap.oversized', live: true })
+            return
+          }
           const headText = msg.head.toString('utf8')
           const rawInner = /"method"\s*:\s*"([^"]{1,64})"/.exec(headText)?.[1]
           let innerMethod: string | undefined
@@ -497,6 +516,7 @@ export class CdpSessionTap {
       },
       reason => failConn(reason),
     )
+    parser.onCloseFrame = connOpts?.onCloseFrame
 
     return {
       feed: (chunk: Buffer) => {

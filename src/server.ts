@@ -50,12 +50,16 @@ if (new Set(clients.map(c => c.name)).size !== clients.length || new Set(clients
 const runDir = `${os.tmpdir()}/rollforward-browser-${port}`
 const label = `rollforward-browser=${port}`
 const viewPage = fs.readFileSync(new URL('view.html', import.meta.url))
+const guardedViewPage = viewPage.toString().replace('const guarded = false', 'const guarded = true')
 const byteBudget = new ByteBudget()
 
 type Phase = 'starting' | 'active' | 'sealed' | 'reaping'
 type Session = BrowserSession & {
   client: string
   phase: Phase
+  agentSockets: Set<net.Socket>
+  agentOperations: number
+  driver?: net.Socket
   expires?: number
   timer?: NodeJS.Timeout
 }
@@ -298,7 +302,7 @@ async function open(spec: any, client: typeof clients[number], version: 3 | 4 | 
       byteBudget,
       guard,
     }),
-    { client: client.name, phase: 'starting' as Phase },
+    { client: client.name, phase: 'starting' as Phase, agentSockets: new Set<net.Socket>(), agentOperations: 0 },
   )
   sessions.set(id, s)
   try {
@@ -415,12 +419,26 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
 
   if (rest === '/guard' || rest === '/guard/start') return guardRoute(s, rest, req, res)
   if (!s.navigationReady) throw fail(409, 'initial navigation required')
-  if (rest === '/view' && req.method === 'GET') return res.writeHead(200, { 'content-type': 'text/html' }).end(viewPage)
+  if (rest === '/view' && req.method === 'GET') {
+    return res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(s.guard ? guardedViewPage : viewPage)
+  }
   if (rest === '/view/activity' && req.method === 'GET') {
     if (s.auditV2.hud === false) throw fail(404, 'activity hud not enabled')
     const num = (k: string) => Math.max(0, Number(searchParams.get(k) ?? '0') || 0)
     return json(res, 200, s.getActivity({ httpAfter: num('httpAfter'), cdpAfter: num('cdpAfter') }), { 'cache-control': 'no-store' })
   }
+  // File transfers and pending page operations cannot cross into a manual
+  // interval. A driver may retry once these finish; never overlap the two.
+  if (s.driver || s.guard?.manual) throw fail(409, 'agent control unavailable')
+  s.agentOperations++
+  try {
+    return await agentRoute(s, rest, req, res)
+  } finally {
+    s.agentOperations--
+  }
+}
+
+async function agentRoute(s: Session, rest: string, req: http.IncomingMessage, res: http.ServerResponse) {
   if (rest === '/page' && req.method === 'GET') return json(res, 200, await s.page())
   if (rest === '/hosts' && req.method === 'PUT') {
     const { hosts } = parseJson(await body(req, MAX_JSON_BODY_BYTES))
@@ -567,6 +585,67 @@ function watchOnly(socket: net.Socket, up: net.Socket, head: Buffer) {
   socket.on('data', take)
 }
 
+// A guarded driver has exclusive use of this browser until it closes. The
+// reservation fences commands *before* the upstream handshake. Only a verified
+// 101 written to this driver enables manual traffic, and only until disconnect.
+function guardedDrive(s: Session, socket: net.Socket, up: net.Socket, key: string) {
+  const guard = s.guard!
+  s.driver = socket
+  for (const end of s.agentSockets) end.destroy()
+  guard.cancelAll()
+
+  const finish = () => {
+    if (s.driver !== socket) return
+    clearTimeout(timer)
+    s.driver = undefined
+    if (guard.manual) {
+      s.onDriverEnd()
+      // sealSession synchronously stops all proxy admission before awaiting
+      // storageState. Never return this browser to the agent.
+      if (s.phase === 'active') void sealSession(s).catch(() => {})
+    }
+    socket.destroy()
+    up.destroy()
+  }
+  const timer = setTimeout(finish, 5_000)
+  for (const end of [socket, up]) {
+    end.once('error', finish)
+    end.once('end', finish)
+    end.once('close', finish)
+  }
+  socket.on('data', finish) // no command before the upgrade
+  let buf = Buffer.alloc(0)
+  const active = () => !shuttingDown && s.phase === 'active' && s.driver === socket &&
+    !guard.stopped && !socket.destroyed && !up.destroyed && !socket.readableEnded && !up.readableEnded
+  const handshake = (data: Buffer) => {
+    buf = Buffer.concat([buf, data])
+    const end = buf.indexOf('\r\n\r\n')
+    if (end < 0 && buf.length <= 16_384) return
+    if (end < 0 || end > 16_384 || !active()) return finish()
+    const response = buf.subarray(0, end).toString('latin1')
+    const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    if (!/^HTTP\/1\.1 101\b/.test(response) ||
+        !/^upgrade:[ \t]*websocket[ \t]*$/im.test(response) ||
+        !/^connection:[ \t]*upgrade[ \t]*$/im.test(response) ||
+        /^sec-websocket-accept:[ \t]*(\S+)/im.exec(response)?.[1] !== accept) return finish()
+
+    up.pause().off('data', handshake)
+    socket.pause().off('data', finish)
+    socket.write(buf, error => {
+      if (error || !active()) return finish()
+      guard.takeover()
+      s.onDriverStart()
+      clearTimeout(timer)
+      const tap = s.cdpTap.attachConnection({ live: true, driveVault: true, onError: finish, onCloseFrame: finish })
+      socket.on('close', () => tap.close())
+      socket.on('data', (chunk: Buffer) => tap.feed(chunk))
+      socket.pipe(up)
+      up.pipe(socket)
+    })
+  }
+  up.on('data', handshake)
+}
+
 // CDP websockets go straight through to the session's browser; /view/drive marks a person at the controls, and /view/watch passes
 // only what watching asks.
 server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
@@ -577,17 +656,24 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
   const url = client ? URL.parse(req.url!, 'http://x') : null
   const [, id, rest] = url?.pathname.match(/^\/sessions\/([^/]+)(\/cdp|\/view\/watch|\/view\/drive)$/) ?? []
   const s = id ? sessions.get(id) : undefined
-  const isInternalPw = Boolean(s && rest === '/cdp' && s.verifyInternalNonce(req.headers['x-rf-internal']))
+  const isInternalPw = Boolean(s && rest === '/cdp' && (!s.guard || s.phase === 'starting') &&
+    s.verifyInternalNonce(req.headers['x-rf-internal']))
   if (!client || !s || s.client !== client.name || !s.wsPath || !(s.phase === 'active' || (s.phase === 'starting' && isInternalPw))) {
     return socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n')
   }
 
-  if (!isInternalPw && (!s.navigationReady || (s.guard && rest === '/view/drive'))) {
-    return socket.end('HTTP/1.1 409 Conflict\r\nconnection: close\r\n\r\n')
-  }
-
   const tapExternalCdp = rest === '/cdp' && !isInternalPw
   const tapDriveVault = rest === '/view/drive'
+  const exclusive = s.guard && tapDriveVault
+  if ((!isInternalPw && !s.navigationReady) ||
+      (rest !== '/view/watch' && (s.driver || s.guard?.manual)) || (exclusive && s.agentOperations)) {
+    return socket.end('HTTP/1.1 409 Conflict\r\nconnection: close\r\n\r\n')
+  }
+  const wsKey = req.headers['sec-websocket-key']
+  if (exclusive && (req.method !== 'GET' || head.length || req.headers.upgrade?.toLowerCase() !== 'websocket' ||
+      typeof wsKey !== 'string' || !/^[a-zA-Z0-9+/]{22}==$/.test(wsKey) || req.headers['sec-websocket-version'] !== '13')) {
+    return socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n')
+  }
 
   s.registerUpgradeSocket(socket, isInternalPw)
   if (socket.destroyed) return
@@ -596,6 +682,17 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
   up.on('error', () => socket.destroy())
   up.on('close', () => socket.destroy())
   socket.on('close', () => up.destroy())
+
+  if (s.guard) {
+    s.registerUpgradeSocket(up, isInternalPw)
+    if (tapExternalCdp) {
+      // Both ends, including pending opens, must be gone before handoff.
+      for (const end of [socket, up]) {
+        s.agentSockets.add(end)
+        end.once('close', () => s.agentSockets.delete(end))
+      }
+    }
+  }
 
   const headers: Record<string, unknown> = { ...req.headers, host: 'localhost' }
   delete headers.authorization
@@ -609,6 +706,7 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
 
   up.write(`GET ${s.wsPath} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`)
 
+  if (exclusive) return guardedDrive(s, socket, up, wsKey!)
   if (rest === '/view/watch') {
     watchOnly(socket, up, head)
   } else {
