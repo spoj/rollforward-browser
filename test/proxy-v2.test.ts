@@ -20,6 +20,7 @@ import {
   type V2Entry,
 } from '../src/proxy.ts'
 import { SecretVault } from '../src/redact.ts'
+import { Guard } from '../src/guard.ts'
 
 const pem = execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=test', '-keyout', '-', '-out', '-'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString()
 const tlsKey = { key: pem.slice(0, pem.indexOf('-----BEGIN CERTIFICATE')), cert: pem.slice(pem.indexOf('-----BEGIN CERTIFICATE')) }
@@ -47,8 +48,10 @@ async function setupHarness(t: any, proxyOpts?: ProxyV2Options, siteOverrides?: 
   await once(upstream, 'listening')
   const upPort = (upstream.address() as net.AddressInfo).port
 
+  const connects: string[] = []
   const viaProxy = http.createServer()
   viaProxy.on('connect', (_req, socket, head) => {
+    connects.push(_req.url!)
     const target = net.connect(upPort, '127.0.0.1', () => {
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
       target.write(head)
@@ -76,8 +79,7 @@ async function setupHarness(t: any, proxyOpts?: ProxyV2Options, siteOverrides?: 
   await once(proxy, 'listening')
 
   t.after(() => {
-    proxy.close()
-    proxy.closeAllConnections()
+    proxy.controller.stopAdmission()
     viaProxy.close()
     viaProxy.closeAllConnections()
     upstream.close()
@@ -106,6 +108,7 @@ async function setupHarness(t: any, proxyOpts?: ProxyV2Options, siteOverrides?: 
     sockPath,
     upPort,
     viaPort,
+    connects,
     site,
     log,
     proxy,
@@ -114,6 +117,214 @@ async function setupHarness(t: any, proxyOpts?: ProxyV2Options, siteOverrides?: 
     setHandler: (fn: typeof upstreamHandler) => { upstreamHandler = fn },
   }
 }
+
+const nextOffer = async (guard: Guard) => {
+  const batch = await guard.poll(AbortSignal.timeout(1500))
+  assert.equal(batch.requests.length, 1)
+  const offer = batch.requests[0]
+  assert.match(offer.id, /^[a-f0-9]{32}$/)
+  assert.ok(offer.remainingMs > 0 && offer.remainingMs <= 2000)
+  return offer
+}
+
+test('guard holds every method before CONNECT, sends only scrubbed evidence and releases the exact request once', async t => {
+  const guard = new Guard('enforce')
+  const vault = new SecretVault()
+  vault.addTrustedHeader('pinpoint')
+  const { sendReq, connects, upstreamHits, log } = await setupHarness(t, { guard, vault }, { siteName: 'catalog' })
+  const body = '{ "card": "pinpoint", "password":"forgotten", "qty":17 }'
+  const send = () => sendReq('POST', '/update?code=hidevalue', {
+    'content-type': 'application/json', authorization: 'Bearer nopublish', cookie: 'a=neither',
+    referer: 'https://t.example/previous?msg=onlyhere',
+  }, body)
+  const pending = send()
+  const { request, id } = await nextOffer(guard)
+  assert.equal(connects.length, 0)
+  assert.equal(request.seq, 1)
+  assert.equal(request.bodyComplete, true)
+  assert.deepEqual(request.target, { site: 'catalog' })
+  assert.match(request.bodyPreview!, /qty.*17/)
+  assert.doesNotMatch(JSON.stringify(request), /pinpoint|forgotten|hidevalue|nopublish|neither|onlyhere|status/)
+  assert.equal(guard.answer(id, 'allow'), true)
+  assert.equal(guard.answer(id, 'allow'), false)
+  assert.equal((await pending).status, 200)
+  assert.equal(upstreamHits[0].url, '/update?code=hidevalue')
+  assert.equal(upstreamHits[0].body.toString(), body)
+  assert.equal(upstreamHits[0].headers.authorization, 'Bearer nopublish')
+  for (const method of ['POST', 'GET', 'HEAD', 'OPTIONS']) {
+    const attempt = method === 'POST' ? send() : sendReq(method, '/possibly-action')
+    const offer = await nextOffer(guard)
+    assert.notEqual(offer.id, id)
+    assert.equal(offer.request.method, method)
+    assert.equal(guard.answer(id, 'allow'), false)
+    assert.equal(guard.answer(offer.id, 'deny'), true)
+    assert.equal((await attempt).status, 403)
+  }
+  assert.equal(upstreamHits.length, 1)
+  const entries = log as V2Entry[]
+  assert.equal(entries[0].guard?.id, id)
+  assert.equal(entries[0].guard?.result, 'allow')
+  assert.equal(entries[0].dispatch, 'dispatched')
+  assert.ok(entries.slice(1).every(e => e.dispatch === 'not_dispatched' && e.guard?.result === 'deny' && e.blocked))
+  assert.doesNotMatch(JSON.stringify(log), /pinpoint|forgotten|hidevalue|nopublish|neither|onlyhere/)
+})
+
+test('guard rejects unsupported messages and preserves hard controls, including after release', async t => {
+  const guard = new Guard('enforce')
+  const { sendReq, connects, log, site } = await setupHarness(t, { guard }, { hardExcept: ['bad.example'] })
+  const json = { 'content-type': 'application/json' }
+  const attempts = [
+    sendReq('POST', '/binary', { 'content-type': 'application/octet-stream' }, 'opaque'),
+    sendReq('POST', '/stream', { 'transfer-encoding': 'chunked' }, 'text'),
+    sendReq('POST', '/dup', json, '{"v":1,"v":2}'),
+    sendReq('POST', '/bad', json, '{"v":1'),
+    sendReq('POST', '/auth', json, '{"x":"do-not-persist"}'),
+    sendReq('POST', '/huge', {}, 'x'.repeat(65537)),
+    sendReq('GET', '/override', { 'x-http-method-override': 'bad!' }),
+    sendReq('GET', '/', {}, '', 'bad.example'),
+    sendReq('GET', '/socket', { connection: 'upgrade', upgrade: 'websocket' }),
+  ]
+  for (const res of await Promise.all(attempts)) assert.equal(res.status, 403)
+  assert.doesNotMatch(JSON.stringify(log), /do-not-persist/)
+  assert.ok((log as V2Entry[]).every(e => e.dispatch === 'not_dispatched'))
+  assert.ok((log as V2Entry[]).some(e => e.kind === 'upgrade' && e.guard?.result === 'unsupported'))
+  const allowed = sendReq('GET', '/change')
+  const { id } = await nextOffer(guard)
+  site.hosts.length = 0
+  guard.answer(id, 'allow')
+  assert.equal((await allowed).status, 403)
+  assert.equal(connects.length, 0)
+  assert.match((log.at(-1) as V2Entry).blocked!, /host/)
+})
+
+test('guard polls are bounded, single-delivery and session-local; poll abort frees the waiter', async t => {
+  const guard = new Guard('enforce')
+  const other = new Guard('enforce')
+  const { sendReq } = await setupHarness(t, { guard })
+  const ctl = new AbortController()
+  const first = guard.poll(ctl.signal)
+  await assert.rejects(guard.poll(), { status: 409 })
+  ctl.abort()
+  assert.deepEqual(await first, { requests: [] })
+  const pending = sendReq('GET', '/seed')
+  const { request, id } = await nextOffer(guard)
+  assert.equal(other.answer(id, 'allow'), false)
+  assert.equal(guard.answer(id, 'deny'), true)
+  assert.equal((await pending).status, 403)
+  const ids = new Set()
+  for (let i = 0; i < 64; i++) {
+    const slot = guard.begin(performance.now())!
+    assert.equal(slot.offer({ ...request, seq: i + 2 }), true)
+    assert.equal(guard.answer(slot.id, 'allow'), false)
+    ids.add(slot.id)
+  }
+  assert.equal(ids.size, 64)
+  assert.equal(guard.begin(performance.now()), undefined)
+  assert.equal((await sendReq('GET', '/overflow')).status, 403)
+  for (let i = 0; i < 8; i++) {
+    const { requests } = await guard.poll()
+    assert.equal(requests.length, 8)
+    for (const item of requests) assert.equal(ids.delete(item.id), true)
+  }
+  assert.equal(ids.size, 0)
+  const waiter = guard.poll()
+  guard.stop()
+  assert.deepEqual(await waiter, { requests: [] })
+})
+
+test('guard deadline covers capture and polling, even when timers cannot run before the answer', async t => {
+  const guard = new Guard('enforce')
+  const byteBudget = new ByteBudget(100)
+  const { sockPath, sendReq, connects, log } = await setupHarness(t, { guard, byteBudget })
+  const pending = sendReq('GET', '/unanswered')
+  const { id } = await nextOffer(guard)
+  const now = performance.now()
+  const clock = t.mock.method(performance, 'now', () => now + 2001)
+  assert.equal(guard.answer(id, 'allow'), false)
+  clock.mock.restore()
+  assert.equal((await pending).status, 403)
+
+  const slow = http.request({ socketPath: sockPath, method: 'POST', path: 'http://t.example/slow', headers: { 'content-length': '4' } })
+  slow.write('x')
+  const noReply = sendReq('GET', '/lost')
+  const lost = await nextOffer(guard)
+  const [res] = await once(slow, 'response')
+  res.resume()
+  slow.destroy()
+  assert.equal(res.statusCode, 403)
+  assert.equal((await noReply).status, 403)
+  assert.equal(guard.answer(lost.id, 'allow'), false)
+  assert.equal(byteBudget.getUsedBytes(), 0)
+  assert.ok((log as V2Entry[]).every(e => e.guard?.result === 'timeout' && e.dispatch === 'not_dispatched'))
+  assert.equal(connects.length, 0)
+})
+
+test('guard discards captures and outstanding offers on handover; manual remains private and bounded to the site', async t => {
+  const guard = new Guard('enforce')
+  const { sendReq, sockPath, log, upstreamHits, proxy } = await setupHarness(t, { guard })
+  const slow = http.request({ socketPath: sockPath, method: 'POST', path: 'http://t.example/before', headers: { 'content-length': '5' } })
+  slow.write('xy')
+  const pending = sendReq('POST', '/pending', {}, 'act')
+  const { id } = await nextOffer(guard)
+  const slowResponse = once(slow, 'response')
+  guard.takeover()
+  assert.equal(guard.answer(id, 'allow'), false)
+  assert.equal((await pending).status, 403)
+  const [res] = await slowResponse
+  res.resume()
+  slow.destroy()
+  assert.equal(res.statusCode, 403)
+  const typed = 'manually-typed'
+  assert.equal((await sendReq('POST', '/' + typed, { referer: 'https://t.example/' + typed }, typed)).status, 200)
+  assert.equal((await sendReq('GET', '/' + typed, {}, '', 'blocked.example')).status, 403)
+  assert.equal((await guard.poll()).requests.length, 0)
+  assert.equal(upstreamHits.length, 1)
+  assert.equal((log[2] as V2Entry).guard?.result, 'manual')
+  assert.doesNotMatch(JSON.stringify(log), /manually-typed/)
+  proxy.controller.finalizeAtSeal()
+  assert.equal(guard.stopped, true)
+  assert.throws(() => guard.takeover())
+})
+
+test('guard client abort, policy change, stopAdmission and seal cannot be answered', async t => {
+  for (const why of ['abort', 'cancel', 'stop', 'seal']) {
+    const guard = new Guard('enforce')
+    const { sockPath, connects, proxy, log } = await setupHarness(t, { guard })
+    const req = http.get({ socketPath: sockPath, path: 'http://t.example/abort' }, r => r.resume())
+    req.on('error', () => {})
+    const { id } = await nextOffer(guard)
+    if (why === 'abort') {
+      req.destroy()
+      await t.waitFor(() => assert.equal(log.length, 1))
+    } else if (why === 'cancel') guard.cancelAll()
+    else if (why === 'stop') proxy.controller.stopAdmission()
+    else proxy.controller.finalizeAtSeal()
+    assert.equal(guard.answer(id, 'allow'), false)
+    assert.equal(connects.length, 0)
+    assert.equal((log[0] as V2Entry).guard?.result, 'cancelled')
+    assert.equal((log[0] as V2Entry).dispatch, 'not_dispatched')
+  }
+})
+
+test('observe sends upload evidence before response, does not wait for or obey the hypothetical verdict', async t => {
+  const guard = new Guard('observe')
+  const { sendReq, setHandler, log, upstreamHits } = await setupHarness(t, { guard })
+  let respond!: () => void
+  setHandler((_req, res) => { respond = () => res.writeHead(202).end() })
+  const pending = sendReq('POST', '/create', { 'content-type': 'application/json' }, '{"count":1}')
+  const { id, request } = await nextOffer(guard)
+  assert.match(request.bodyPreview!, /count/)
+  assert.ok(!('status' in request))
+  await t.waitFor(() => assert.equal(upstreamHits.length, 1))
+  assert.equal(guard.answer(id, 'deny'), true)
+  respond()
+  assert.equal((await pending).status, 202)
+  assert.equal((log[0] as V2Entry).guard?.result, 'observe')
+  assert.equal((log[0] as V2Entry).guard?.id, id)
+  setHandler(undefined)
+  assert.equal((await sendReq('GET', '/next')).status, 200)
+  assert.equal((await nextOffer(guard)).request.path, '/next')
+})
 
 test('method override escalation only: POST+Override:GET stays write; override or body on safe verb forces isWrite', async t => {
   const { sendReq, log } = await setupHarness(t)
