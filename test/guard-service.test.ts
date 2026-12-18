@@ -33,7 +33,7 @@ const api = async (method: string, path: string, data?: unknown, bearer = key) =
   const res = await fetch(`http://127.0.0.1:${port}${path}`, {
     method, headers: { authorization: `Bearer ${bearer}` }, body: JSON.stringify(data), signal: AbortSignal.timeout(45_000),
   })
-  if (path.includes('/guard') || path === '/v5/sessions') assert.equal(res.headers.get('cache-control'), 'no-store')
+  if (path.includes('/guard') || path === '/v5/sessions' || (/^\/sessions\//.test(path) && res.status < 400)) assert.equal(res.headers.get('cache-control'), 'no-store')
   const body = res.headers.get('content-type')?.includes('json') ? await res.json() : await res.text()
   return { status: res.status, body }
 }
@@ -203,6 +203,10 @@ test('manual control ends the agent, keeps the same page and site limits, and se
     ['GET', '/files/tmp/x'], ['PUT', '/files/tmp/x'], ['POST', '/reload'], ['GET', '/page'], ['GET', '/screenshot'], ['PUT', '/hosts'],
   ]) assert.equal((await api(method, root + path)).status, 409)
   const page = driver.contexts()[0].pages()[0]
+  await page.evaluate(() => {
+    document.cookie = 'changed=manual-cookie; path=/'
+    localStorage.setItem('changed', 'manual-local')
+  })
   assert.equal(await page.title(), 'same tab')
   assert.equal((await api('GET', root + '/view/activity')).body.live, true)
   const status = await page.evaluate(() => new Promise(resolve => setTimeout(async () => {
@@ -223,6 +227,7 @@ test('manual control ends the agent, keeps the same page and site limits, and se
   assert.equal((await upgrade(root + '/cdp')).status, 404)
   const snap = (await api('POST', root + '/seal', {})).body
   assert.equal(snap.sealed, true)
+  assert.equal(snap.state, null)
   assert.equal(snap.shotCursor, shotsBefore)
   const httpLog = (await api('GET', root + '/log?after=0')).body.entries
   const cdpLog = (await api('GET', root + '/cdp-log?after=0')).body.entries
@@ -232,6 +237,27 @@ test('manual control ends the agent, keeps the same page and site limits, and se
   assert.ok(cdpLog.some((e: any) => e.live && e.method === 'Page.navigate'))
   assert.doesNotMatch(JSON.stringify([httpLog, cdpLog]), /private-(example|body|navigation|blocked)/)
   assert.equal((await api('DELETE', root + '?sealed=1')).status, 200)
+})
+
+test('sealing during a manual interval discards the changed login even on plain DELETE', async () => {
+  const root = await ready()
+  const driver = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${root}/view/drive`, { headers })
+  const page = driver.contexts()[0].pages()[0]
+  await page.evaluate(() => {
+    document.cookie = 'credential=changed-user; path=/'
+    localStorage.setItem('login', 'manual-private')
+  })
+  assert.match(await page.evaluate(() => document.cookie), /changed-user/)
+  assert.equal((await api('POST', root + '/seal', {})).body.state, null)
+  assert.ok((await api('GET', root + '/log?v=2')).body.entries.some((row: any) => row.guard))
+  const log = (await api('GET', root + '/log')).body
+  assert.ok(log.length)
+  for (const row of log) assert.ok(Object.keys(row).every(k =>
+    ['t', 'method', 'url', 'status', 'dest', 'from', 'blocked', 'error', 'live'].includes(k)))
+  const result = await api('DELETE', root)
+  assert.equal(result.body.state, null)
+  assert.deepEqual(result.body.log, log)
+  assert.doesNotMatch(JSON.stringify(result.body), /changed-user|manual-private/)
 })
 
 test('guarded drive refuses an in-progress file operation; abrupt disconnect is terminal in observe too', async t => {

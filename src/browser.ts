@@ -573,7 +573,9 @@ export class BrowserSession {
     const timeoutMs = this.opts.sealTimeoutMs ?? SEAL_STEP_TIMEOUT_MS
     let state: unknown = null
     try {
-      const ctx = this.pw?.isConnected() ? this.pw.contexts()[0] : undefined
+      // Never even collect cookies or local storage after manual control:
+      // the person may have signed in as someone else in the same tab.
+      const ctx = !this.guard?.wasManual && this.pw?.isConnected() ? this.pw.contexts()[0] : undefined
       state = ctx ? await withTimeout(ctx.storageState(), timeoutMs, null) : null
     } finally {
       if (this.pw) await withTimeout(this.pw.close(), timeoutMs, undefined)
@@ -589,6 +591,7 @@ export class BrowserSession {
     }
 
     const cSnap = this.cdpTap.seal()
+    if (this.guard?.wasManual) this.vault.clear()
 
     this.sealedSnapshot = {
       sealed: true,

@@ -26,6 +26,7 @@ export class Guard {
   private wake?: () => void
   private phase: 'agent' | 'manual' | 'stopped' = 'agent'
   private epoch = 0
+  private handedOff = false
 
   constructor(mode: GuardMode) {
     if (mode !== 'enforce' && mode !== 'observe') throw new Error('invalid guard mode')
@@ -33,6 +34,7 @@ export class Guard {
   }
 
   get manual() { return this.phase === 'manual' }
+  get wasManual() { return this.handedOff }
   get stopped() { return this.phase === 'stopped' }
   get generation() { return this.epoch }
 
@@ -44,6 +46,7 @@ export class Guard {
   takeover() {
     if (this.phase !== 'agent') throw new Error('guard inactive')
     this.cancelAll()
+    this.handedOff = true
     this.phase = 'manual'
     this.wake?.()
   }

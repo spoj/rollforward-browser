@@ -341,6 +341,13 @@ async function open(spec: any, client: typeof clients[number], version: 3 | 4 | 
   }
 }
 
+function plainLog(s: Session) {
+  const rows = s.log.filter((e): e is V2Entry => !e.rec)
+  if (!s.guard) return rows
+  return rows.map(({ t, method, url, status, dest, from, blocked, error, live }) =>
+    ({ t, method, url, status, dest, from, blocked, error, live }))
+}
+
 async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   const url = URL.parse(req.url!, 'http://x')
   if (url && (url.pathname === '/v5/sessions' || url.pathname.includes('/guard'))) res.setHeader('cache-control', 'no-store')
@@ -382,6 +389,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   const [, id, rest] = pathname.match(/^\/sessions\/([^/]+)(.*)$/) ?? []
   const s = sessions.get(id)
   if (!s || s.client !== client.name || s.phase === 'starting') throw fail(404, 'no such session')
+  if (s.guard) res.setHeader('cache-control', 'no-store')
   if (s.phase === 'reaping') throw fail(410, 'session closed')
 
   // Routes available on sealed / TTL-expired sessions for draining
@@ -390,7 +398,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
       await reapSession(s)
       return json(res, 200, { deleted: true })
     }
-    const result = await reapSession(s, snap => ({ state: snap.state, log: s.log.filter((e): e is V2Entry => !e.rec) }))
+    const result = await reapSession(s, snap => ({ state: snap.state, log: plainLog(s) }))
     return json(res, 200, result)
   }
 
@@ -399,12 +407,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   }
 
   if (rest === '/log' && req.method === 'GET') {
-    if (searchParams.has('after') || searchParams.has('limit')) {
+    if (searchParams.has('after') || searchParams.has('limit') || (s.guard && searchParams.get('v') === '2')) {
       const after = Math.max(0, Number(searchParams.get('after') ?? '0') || 0)
       const limit = Math.min(500, Math.max(1, Number(searchParams.get('limit') ?? '500') || 500))
       return json(res, 200, s.proxy!.controller.getLogPage(after, limit))
     }
-    return json(res, 200, s.log.filter((e): e is V2Entry => !e.rec))
+    return json(res, 200, plainLog(s))
   }
 
   if (rest === '/cdp-log' && req.method === 'GET') {
@@ -534,7 +542,9 @@ async function guardRoute(s: Session, rest: string, req: http.IncomingMessage, r
 const server = http.createServer((req, res) => route(req, res).catch(e => {
   if (res.headersSent || res.destroyed) return res.destroy()
   const status = e.status ?? 500
-  json(res, status, { error: e.message }, status === 413 ? { connection: 'close' } : undefined)
+  // URLs and file paths can appear in Playwright and subprocess exception text.
+  const error = res.getHeader('cache-control') === 'no-store' ? http.STATUS_CODES[status] ?? 'request failed' : e.message
+  json(res, status, { error }, status === 413 ? { connection: 'close' } : undefined)
 }))
 
 // What a watcher may ask of the browser: its tabs, and a screencast of one.
@@ -645,7 +655,7 @@ function guardedDrive(s: Session, socket: net.Socket, up: net.Socket, key: strin
       guard.takeover()
       s.onDriverStart()
       clearTimeout(timer)
-      const tap = s.cdpTap.attachConnection({ live: true, driveVault: true, onError: finish, onCloseFrame: finish })
+      const tap = s.cdpTap.attachConnection({ live: true, onError: finish, onCloseFrame: finish })
       socket.on('close', () => tap.close())
       socket.on('data', (chunk: Buffer) => tap.feed(chunk))
       socket.pipe(up)
