@@ -190,7 +190,7 @@ test('guarded authentication navigation stays out of offers, HTTP, CDP, HUD and 
     surfaces.push(result.body)
   }
   assert.doesNotMatch(JSON.stringify(surfaces), /748592/)
-  assert.equal((await api('GET', root + '/screenshot')).status, 403)
+  assert.deepEqual(await api('GET', root + '/screenshot'), { status: 403, body: { error: 'Forbidden' } })
   await page.goto('http://site.test/next')
   const item = await poll(root)
   assert.equal(item.request.path, '/next')
@@ -212,7 +212,9 @@ test('manual control ends the agent, keeps the same page and site limits, and se
   assert.match(viewer.body, /const guarded = true/)
   const pending = agentPage.evaluate(() => fetch('/held', { method: 'POST', body: new URLSearchParams({ step: 'first' }) })).catch(() => {})
   const { id } = await poll(root)
+  const pendingPoll = api('GET', root + '/guard')
   const driver = await connect('/view/drive')
+  assert.equal((await pendingPoll).status, 409)
   await pending
   assert.equal(agent.isConnected(), false)
   assert.equal((await answer(root, id)).body.accepted, false)

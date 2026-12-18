@@ -1,6 +1,10 @@
 import { isAuthUrl, isSensitiveKey, sanitizeUrl, type SecretVault } from './redact.ts'
 import { isSensitiveContainerKey } from './shared/redact.ts'
 
+// Include short codes attached directly to a route/label, such as otp1234
+// and auth-1234, which aren't high entropy or standalone credential keys.
+const AUTH_MARKER = /(?:^|[._~ -])(?:auth|login|sign[-_]?in|otp|totp|pin|session|mfa|2fa|token|password|passcode)(?=$|[._~ -]|\d)/i
+
 // The generic audit sanitizer intentionally retains ordinary path segments
 // and replaces query values with type hints. Neither a credential route nor
 // a lossy template is evidence for an exact protected operation. Use the
@@ -8,11 +12,11 @@ import { isSensitiveContainerKey } from './shared/redact.ts'
 export function guardedTarget(raw: URL | string | null, vault?: SecretVault) {
   const url = typeof raw === 'string' ? URL.parse(raw) : raw
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
-      url.search || url.hash || isAuthUrl(url) || !/^\/[a-z0-9._~/-]*$/i.test(url.pathname)) return
+      url.search || url.hash || isAuthUrl(url) || AUTH_MARKER.test(url.hostname) || !/^\/[a-z0-9._~/-]*$/i.test(url.pathname)) return
   const parts = url.pathname.slice(1).split('/')
   for (const [i, segment] of parts.entries()) {
-    if (isSensitiveKey(segment) || isSensitiveKey(segment.split('.')[0])) return
-    if (i + 1 < parts.length && /(?:^|[-_.])(?:verify|verification|challenge|reset|activate|recover|magic-link|ticket)(?:$|[-_.])/i.test(segment)) return
+    if (AUTH_MARKER.test(segment) || isSensitiveKey(segment) || isSensitiveKey(segment.split('.')[0])) return
+    if (i + 1 < parts.length && /(?:^|[-_.])(?:verify|verification|confirm|challenge|reset|activate|recover|magic(?:-link)?|ticket)(?:$|[-_.])/i.test(segment)) return
   }
   const safe = sanitizeUrl(url)
   if (safe.url !== url.href || safe.path !== url.pathname || safe.authority !== url.host || vault?.scrub(safe.url).count) return
@@ -34,7 +38,7 @@ function field(key: string, names: Set<string>) {
 // Restrict evidence to simple scalar strings. In particular, do not export
 // embedded links (including query values), encoded subdocuments or delimiters.
 function simple(text: string) {
-  return /^[\p{L}\p{M}\p{N}\p{Sc} @.,_!'()+-]*$/u.test(text) && !isSensitiveKey(text)
+  return /^[\p{L}\p{M}\p{N}\p{Sc} @.,_!'()+-]*$/u.test(text) && !isSensitiveKey(text) && !AUTH_MARKER.test(text)
 }
 
 // A preview is not a parser. Require the actual typed input to round-trip

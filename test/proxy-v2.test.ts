@@ -228,7 +228,7 @@ test('guarded URLs and referrers never export credentials or opaque query and pa
     const { sendReq, log, upstreamHits } = await setupHarness(t, { guard })
     const canary = '947165'
     const paths = [
-      '/otp/' + canary, '/session/' + canary, '/verify/' + canary, '/login;key=' + canary,
+      '/otp/' + canary, '/OTP' + canary, '/auth-' + canary, '/confirm/' + canary, '/session/' + canary, '/verify/' + canary, '/login;key=' + canary,
       '/%6Ftp/' + canary, '/item%2Fotp%2F' + canary, '/asset%253Ftoken%253D' + canary,
       '/normal?value=' + canary, '/normal?otp%3D' + canary + '=x', '/item;id=' + canary,
     ]

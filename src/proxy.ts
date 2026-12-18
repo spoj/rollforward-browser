@@ -649,7 +649,7 @@ export function startProxy(
     const cdpCursorAtArrival = opts?.getCdpCursor?.() ?? 0
     const liveAtStart = isLiveNow()
     const genAtStart = prepareOutbound ? liveGen?.() : undefined
-    if (prepareOutbound) vault?.ingestRequestHeaders(req.headers, Boolean(guard))
+    if (prepareOutbound && !guard?.wasManual) vault?.ingestRequestHeaders(req.headers, Boolean(guard))
     const outboundSnap = prepareOutbound && url ? buildOutboundSnapshot(req, url) : undefined
     return {
       req,
@@ -1013,7 +1013,7 @@ export function startProxy(
     const respond = (r: http.IncomingMessage) => {
       headerMs = Math.round(performance.now() - startMs)
       status = r.statusCode ?? 0
-      vault?.ingestSetCookie(r.headers['set-cookie'])
+      if (!guard?.wasManual) vault?.ingestSetCookie(r.headers['set-cookie'])
       resType = normalizeContentType(r.headers['content-type'])
 
       const headers = { ...r.headers }
@@ -1205,7 +1205,7 @@ export function startProxy(
       const destroyUpSock = () => upSocket.destroy()
       upSocket.on('close', () => { activeUpstreams.delete(upSocket); socket.off('close', destroyUpSock) })
       socket.once('close', destroyUpSock)
-      vault?.ingestSetCookie(r.headers['set-cookie'])
+      if (!guard?.wasManual) vault?.ingestSetCookie(r.headers['set-cookie'])
       settle({ status: 101, dispatch: 'dispatched' })
       socket.write(`HTTP/1.1 101 Switching Protocols\r\n${Object.entries(r.headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`)
       upSocket.write(head)

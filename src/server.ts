@@ -506,6 +506,8 @@ async function guardRoute(s: Session, rest: string, req: http.IncomingMessage, r
       if (!res.writableFinished) for (const item of batch.requests) guard.abandon(item.id)
     }
     if (res.destroyed) return abandon()
+    if (s.phase !== 'active' || guard.expired) throw fail(410, 'session closed')
+    if (guard.manual) throw fail(409, 'manual control')
     res.once('close', abandon)
     return json(res, 200, batch)
   }
@@ -516,7 +518,7 @@ async function guardRoute(s: Session, rest: string, req: http.IncomingMessage, r
     if (typeof input?.id === 'string') guard.abandon(input.id)
     throw fail(400, 'duplicate guard field')
   }
-  if (s.phase !== 'active' || guard.stopped) throw fail(410, 'session closed')
+  if (s.phase !== 'active' || guard.stopped || guard.expired) throw fail(410, 'session closed')
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, 'expected object')
   if (rest === '/guard/start') {
     if (Object.keys(input).length) throw fail(400, 'expected empty object')

@@ -94,6 +94,10 @@ export class Guard {
           finish('unsupported')
           return false
         }
+        if (this.expired) {
+          finish('cancelled')
+          return false
+        }
         if (performance.now() - start >= HOLD_MS) {
           finish('timeout')
           return false
@@ -109,6 +113,10 @@ export class Guard {
     const requests: Offer[] = []
     for (const [id, item] of this.pending) {
       if (!item.request) continue
+      if (this.expired) {
+        item.finish('cancelled')
+        continue
+      }
       const remainingMs = Math.floor(item.start + HOLD_MS - performance.now())
       if (remainingMs <= 0) {
         item.finish('timeout')
@@ -123,7 +131,7 @@ export class Guard {
   }
 
   async poll(signal?: AbortSignal): Promise<{ requests: Offer[] }> {
-    if (signal?.aborted || this.phase !== 'agent') return { requests: [] }
+    if (signal?.aborted || this.phase !== 'agent' || this.expired) return { requests: [] }
     const batch = this.take()
     if (batch.requests.length) return batch
     if (this.wake) throw Object.assign(new Error('poll already pending'), { status: 409 })
