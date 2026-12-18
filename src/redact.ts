@@ -243,8 +243,8 @@ export class SecretVault {
     return this.addToTrusted(this.trustedDrive, value)
   }
 
-  addToken(value: string): boolean {
-    if (!isTokenShaped(value)) return false
+  addToken(value: string, credential = false): boolean {
+    if (credential ? value.length < MIN_TRUSTED_LEN : !isTokenShaped(value)) return false
     if (this.trustedHeaders.values.has(value) || this.trustedDrive.values.has(value)) return true
     const bytes = Buffer.byteLength(value)
     if (bytes > MAX_LRU_TOKEN_BYTES || bytes > LRU_MAX_BYTES) return false
@@ -322,12 +322,15 @@ export class SecretVault {
     if (viaToken) this.addTrustedHeader(viaToken)
   }
 
-  ingestRequestHeaders(headers: http.IncomingHttpHeaders): void {
-    if (typeof headers.cookie === 'string') forEachCookieValue(headers.cookie, v => this.addToken(v))
-    if (typeof headers.authorization === 'string') forEachAuthValue(headers.authorization, v => this.addToken(v))
+  ingestRequestHeaders(headers: http.IncomingHttpHeaders, guarded = false): void {
+    // The guard may send evidence off-box immediately. Protect echoes of
+    // lower-entropy credentials too, still only in the bounded, untrusted LRU.
+    const add = (value: string) => this.addToken(value, guarded)
+    if (typeof headers.cookie === 'string') forEachCookieValue(headers.cookie, add)
+    if (typeof headers.authorization === 'string') forEachAuthValue(headers.authorization, add)
     for (const h of ['x-csrf-token', 'x-xsrf-token', 'x-requestdigest'] as const) {
       const v = headers[h]
-      if (typeof v === 'string' && v.trim()) this.addToken(v.trim())
+      if (typeof v === 'string' && v.trim()) add(v.trim())
     }
   }
 

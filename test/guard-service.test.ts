@@ -133,6 +133,14 @@ test('registration precedes navigation; redirects require a fresh answer; seal c
   const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${root}/cdp`, { headers })
   const page = browser.contexts()[0].pages()[0]
   const post = () => page.evaluate(async () => (await fetch('/change', { method: 'POST', body: 'item=update' })).status)
+  const duplicate = post()
+  const firstPost = await poll(root)
+  const ambiguous = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method: 'POST', headers, body: `{"id":"${firstPost.id}","action":"deny","action":"allow"}`,
+  })
+  assert.equal(ambiguous.status, 400)
+  await ambiguous.text()
+  assert.equal(await duplicate, 403)
   const pending = post()
   const item = await poll(root)
   assert.equal(item.request.bodyPreview, 'item=update')

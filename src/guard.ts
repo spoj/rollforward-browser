@@ -14,7 +14,7 @@ type Ticket = {
   start: number
   delivered: boolean
   request?: SafeRequestProjection
-  finish: (result: Resolution) => void
+  finish: (result: Resolution) => boolean
 }
 
 // One instance per session. A slot covers the entire capture, not just time spent
@@ -54,13 +54,13 @@ export class Guard {
     this.wake?.()
   }
 
-  begin(start: number, done?: (result: Resolution, id: string) => void) {
+  begin(start: number, done?: (result: Resolution, id: string) => boolean) {
     if (this.phase !== 'agent' || this.pending.size >= MAX_PENDING) return
     const id = randomBytes(16).toString('hex')
     const finish = (result: Resolution) => {
-      if (!this.pending.delete(id)) return
+      if (!this.pending.delete(id)) return false
       clearTimeout(timer)
-      done?.(result, id)
+      return done?.(result, id) ?? true
     }
     const timer = setTimeout(() => finish('timeout'), Math.max(1, start + HOLD_MS - performance.now()))
     timer.unref()
@@ -137,7 +137,6 @@ export class Guard {
       item.finish('deny')
       return false
     }
-    item.finish(action)
-    return true
+    return item.finish(action)
   }
 }

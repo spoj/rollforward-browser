@@ -132,7 +132,7 @@ test('guard holds every method before CONNECT, sends only scrubbed evidence and 
   const vault = new SecretVault()
   vault.addTrustedHeader('pinpoint')
   const { sendReq, connects, upstreamHits, log } = await setupHarness(t, { guard, vault }, { siteName: 'catalog' })
-  const body = '{ "card": "pinpoint", "password":"forgotten", "qty":17 }'
+  const body = '{ "card": "pinpoint", "password":"forgotten", "qty":17, "echo":"neither nopublish" }'
   const send = () => sendReq('POST', '/update?code=hidevalue', {
     'content-type': 'application/json', authorization: 'Bearer nopublish', cookie: 'a=neither',
     referer: 'https://t.example/previous?msg=onlyhere',
@@ -175,23 +175,25 @@ test('guard rejects unsupported messages and preserves hard controls, including 
   const json = { 'content-type': 'application/json' }
   const attempts = [
     sendReq('POST', '/binary', { 'content-type': 'application/octet-stream' }, 'opaque'),
+    sendReq('POST', '/unknown', { 'content-type': 'application/x-protobuf' }, 'opaque'),
+    sendReq('POST', '/large-preview', { 'content-type': 'text/plain' }, 'check item '.repeat(300)),
     sendReq('POST', '/stream', { 'transfer-encoding': 'chunked' }, 'text'),
     sendReq('POST', '/dup', json, '{"v":1,"v":2}'),
     sendReq('POST', '/bad', json, '{"v":1'),
     sendReq('POST', '/auth', json, '{"x":"do-not-persist"}'),
     sendReq('POST', '/huge', {}, 'x'.repeat(65537)),
-    sendReq('GET', '/override', { 'x-http-method-override': 'bad!' }),
+    sendReq('GET', '/override', { 'x-http-method-override': 'privatevalue' }),
     sendReq('GET', '/', {}, '', 'bad.example'),
     sendReq('GET', '/socket', { connection: 'upgrade', upgrade: 'websocket' }),
   ]
   for (const res of await Promise.all(attempts)) assert.equal(res.status, 403)
-  assert.doesNotMatch(JSON.stringify(log), /do-not-persist/)
+  assert.doesNotMatch(JSON.stringify(log), /do-not-persist|privatevalue/i)
   assert.ok((log as V2Entry[]).every(e => e.dispatch === 'not_dispatched'))
   assert.ok((log as V2Entry[]).some(e => e.kind === 'upgrade' && e.guard?.result === 'unsupported'))
   const allowed = sendReq('GET', '/change')
   const { id } = await nextOffer(guard)
   site.hosts.length = 0
-  guard.answer(id, 'allow')
+  assert.equal(guard.answer(id, 'allow'), false)
   assert.equal((await allowed).status, 403)
   assert.equal(connects.length, 0)
   assert.match((log.at(-1) as V2Entry).blocked!, /host/)

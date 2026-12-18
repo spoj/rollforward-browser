@@ -7,6 +7,7 @@ import { domainToASCII } from 'node:url'
 import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
 import { Guard } from './guard.ts'
+import { scanJsonDuplicateKeys } from './redact.ts'
 import { ByteBudget, type AuditV2Config, type Site, type V2Entry } from './proxy.ts'
 import {
   MAX_DISALLOW_RULES,
@@ -363,7 +364,10 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if ((pathname === '/sessions' || pathname === '/v4/sessions' || pathname === '/v5/sessions') && req.method === 'POST') {
     if (isDraining(now)) throw fail(503, 'updating: try again in a few minutes')
     const version = pathname === '/v5/sessions' ? 5 : pathname === '/v4/sessions' ? 4 : 3
-    const result = await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client, version)
+    const payload = await body(req, MAX_SESSION_OPEN_BYTES)
+    const spec = parseJson(payload)
+    if (version === 5 && scanJsonDuplicateKeys(payload.toString())) throw fail(400, 'duplicate session field')
+    const result = await open(spec, client, version)
     if (version === 5 && res.destroyed) {
       const abandoned = sessions.get(result.id)
       if (abandoned) await reapSession(abandoned)
@@ -493,7 +497,12 @@ async function guardRoute(s: Session, rest: string, req: http.IncomingMessage, r
     return json(res, 200, batch)
   }
   if (req.method !== 'POST') throw fail(404, 'no such route')
-  const input = parseJson(await body(req, 256))
+  const payload = await body(req, 256)
+  const input = parseJson(payload)
+  if (scanJsonDuplicateKeys(payload.toString())) {
+    if (typeof input?.id === 'string') guard.abandon(input.id)
+    throw fail(400, 'duplicate guard field')
+  }
   if (s.phase !== 'active' || guard.stopped) throw fail(410, 'session closed')
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, 'expected object')
   if (rest === '/guard/start') {

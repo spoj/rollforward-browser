@@ -240,6 +240,7 @@ const ALLOWED_FETCH_DESTS = new Set([
   'serviceworker', 'sharedworker', 'style', 'track', 'video', 'webidentity', 'worker', 'xslt',
 ])
 
+const INSPECTABLE_BODY_TYPE = /^(?:text\/plain|application\/x-www-form-urlencoded|(?:application|text)\/(?:[\w.+-]+\+)?(?:json|xml))$/
 const MAX_ENTRY_BYTES = 12 * 1024
 const MAX_PREVIEW_BYTES_PER_SESSION = 256 * 1024
 const MAX_PAGE_BYTES = 4 * 1024 * 1024
@@ -456,6 +457,7 @@ export function startProxy(
 
   const check = (url: URL | null) => {
     if (!url) return 'malformed request'
+    if (guard && (url.username || url.password)) return 'malformed request'
     const host = strictHosts ? normalizeHostname(url.hostname) : url.hostname
     if (!host) return 'malformed request'
     if ((site.public || site.open || (site.httpsOnlyExternal && !isExplicitInternal(host) && !via(host))) && url.protocol !== 'https:') return 'https only'
@@ -496,6 +498,15 @@ export function startProxy(
   const classifyArrival = (req: http.IncomingMessage, url: URL | null, effectiveHeaders?: Record<string, string | string[] | undefined>) => {
     const hdrs = effectiveHeaders ?? req.headers
     const sem = classifyMethod(req.method, hdrs)
+    if (guard && sem.hdr) {
+      // Never echo arbitrary override header contents in a guard offer or audit.
+      for (const [name, value] of Object.entries(sem.hdr)) {
+        const verb = value.trim().toUpperCase()
+        if (!http.METHODS.includes(verb)) sem.invalidOrConflictingOverride = true
+        sem.hdr[name] = http.METHODS.includes(verb) ? verb : '[REDACTED]'
+      }
+      if (!http.METHODS.includes(sem.effectiveMethod)) sem.effectiveMethod = 'UNKNOWN'
+    }
     const declaredBytes = parseDeclaredBytes(hdrs)
     const hasBodyHint = (declaredBytes ?? 0) > 0 || Boolean(req.headers['transfer-encoding']) || Boolean(hdrs['transfer-encoding'])
     const hasPotentialBody = !SAFE_METHODS.has(sem.wireMethod) || hasBodyHint
@@ -555,15 +566,10 @@ export function startProxy(
   }
 
   const forGuard = (safe: SafeRequestProjection) => {
-    const { scrubbed, pBytes } = scrubProjection({ ...safe, ...(safe.hdr && { hdr: { ...safe.hdr } }) }, offeredPreviewBytes)
-    if (scrubbed.hdr) {
-      // Method overrides are semantic hints, not arbitrary header values.
-      for (const [name, value] of Object.entries(scrubbed.hdr)) {
-        const verb = value.trim().toUpperCase()
-        scrubbed.hdr[name] = http.METHODS.includes(verb) ? verb : '[REDACTED]'
-      }
-    }
+    const { scrubbed, pBytes } = scrubProjection({ ...safe }, offeredPreviewBytes)
     offeredPreviewBytes += pBytes
+    // The target is caller-supplied catalog metadata, not a page value.
+    scrubbed.target = safe.target
     return scrubbed
   }
 
@@ -574,6 +580,12 @@ export function startProxy(
     const draft: V2Entry = { n: cursorCounter + 1, ...entryWithoutN }
     const isSiteWrite = draft.isWrite && matches(site.hosts, extractAuthorityHost(draft.authority))
     const { scrubbed, pBytes } = scrubProjection(draft, previewBytes)
+    if (draft.guard) {
+      // These are generated states, not request fields; a cookie matching
+      // 'manual' or 'dispatched' must not corrupt the audit protocol.
+      scrubbed.guard = draft.guard
+      scrubbed.dispatch = draft.dispatch
+    }
     const bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8')
     const avail = maxLogBytes - logBytes - inflightSiteWrites * MAX_ENTRY_BYTES
 
@@ -612,7 +624,7 @@ export function startProxy(
     const cdpCursorAtArrival = opts?.getCdpCursor?.() ?? 0
     const liveAtStart = isLiveNow()
     const genAtStart = prepareOutbound ? liveGen?.() : undefined
-    if (prepareOutbound) vault?.ingestRequestHeaders(req.headers)
+    if (prepareOutbound) vault?.ingestRequestHeaders(req.headers, Boolean(guard))
     const outboundSnap = prepareOutbound && url ? buildOutboundSnapshot(req, url) : undefined
     return {
       req,
@@ -666,7 +678,8 @@ export function startProxy(
     const navMode = typeof hdrs['sec-fetch-mode'] === 'string' ? hdrs['sec-fetch-mode'].toLowerCase() : ''
     const isDocumentNav = dest === 'document' || (!dest && (navMode === 'navigate' || (!navMode && typeof hdrs.accept === 'string' && /\btext\/html\b/i.test(hdrs.accept))))
     const logoutNav = extra.dispatched !== false && !extra.fallbackReason && kind === 'http' && isDocumentNav && url ? isLogoutUrl(url.href) : false
-    const from = typeof hdrs.referer === 'string' && hdrs.referer ? sanitizeUrl(hdrs.referer).url : undefined
+    const from = typeof hdrs.referer === 'string' && hdrs.referer && (!guard || /^https?:\/\//i.test(hdrs.referer))
+      ? sanitizeUrl(hdrs.referer).url : undefined
     const prefixBuf = extra.prefixBuf ?? Buffer.alloc(0)
     const transport = extra.transport ?? 'not-read'
     const bodyComplete = extra.bodyComplete ?? false
@@ -777,6 +790,7 @@ export function startProxy(
       if (!res.destroyed) {
         res.writeHead(403, { 'content-type': 'text/plain', connection: 'close' }).end('rollforward-browser: ' + blocked + '\n')
       }
+      return result === 'deny'
     }
     if (req.headers['transfer-encoding'] !== undefined || req.headers.trailer !== undefined ||
         req.headers['content-length'] !== outboundSnap!.headers['content-length'] ||
@@ -795,6 +809,7 @@ export function startProxy(
       if (blocked) return refuse('cancelled', id, blocked)
       if (performance.now() - startMs >= HOLD_MS) return refuse('timeout', id)
       if (dispatch(ctx, res, reservation, { bytes, safe, log: report(startMs, 'allow', id) }) === false) return refuse('timeout', id)
+      return true
     })
     if (!slot) {
       byteBudget.release(len)
@@ -813,12 +828,12 @@ export function startProxy(
         hasBody: len > 0, transport: 'complete', bodyComplete: true,
       })
       const request = forGuard(safe)
+      if (len > 0 && (!request.bodyPreview || request.bodyPreview.includes('…') ||
+          (request.reqType && !INSPECTABLE_BODY_TYPE.test(request.reqType)))) return slot.reject()
       if (!request.decodeComplete || request.live || request.overrideInvalid || request.overrideDowngrade ||
           request.url.includes('…') || request.path.includes('…') || request.authority.includes('…') ||
-          !('site' in request.target) || request.target.site !== siteName ||
           request.dupKeys || request.reqTrunc || request.reqOmitted ||
-          (request.isWrite && request.completeness.extract !== 'complete') ||
-          (len > 0 && (!request.bodyPreview || request.bodyPreview.includes('…')))) return slot.reject()
+          (request.isWrite && request.completeness.extract !== 'complete')) return slot.reject()
       slot.offer(request)
     }
     bytes = Buffer.alloc(len)
@@ -860,7 +875,8 @@ export function startProxy(
     const { req, startMs, url, seq, liveAtStart, genAtStart, outboundSnap, arrival } = ctx
     let guardLog = held?.log ?? (guard?.manual ? report(startMs, 'manual') : undefined)
     const tee = held ? undefined : createPrefixTee(req, byteBudget, guard ? !guard.manual : arrival.hasPotentialBody, prefixTimeoutMs, guard?.manual)
-    const total = () => tee?.totalBytes ?? held!.bytes.length
+    const capturedBytes = held?.bytes.length ?? 0
+    const total = () => tee?.totalBytes ?? capturedBytes
     let projected = held?.safe
     const project = () => {
       if (projected) return projected
