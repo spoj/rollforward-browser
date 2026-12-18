@@ -36,6 +36,7 @@ export const SECRET_PATTERNS: RegExp[] = [
   /(?<![A-Za-z0-9])u![A-Za-z0-9+/=_-]{12,}/g,
   /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}\b/g,
+  /rft_[A-Za-z0-9_-]{32}/g, // RF personal token (24 bytes in base64url), even embedded in prose.
   /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}\b/g,
   /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}\b/g,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
