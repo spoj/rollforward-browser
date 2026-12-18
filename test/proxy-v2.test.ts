@@ -133,7 +133,7 @@ test('guard holds every method before CONNECT, sends only scrubbed evidence and 
   vault.addTrustedHeader('pinpoint')
   const { sendReq, connects, upstreamHits, log } = await setupHarness(t, { guard, vault }, { siteName: 'catalog' })
   const body = '{ "card": "pinpoint", "password":"forgotten", "qty":17, "echo":"neither nopublish" }'
-  const send = () => sendReq('POST', '/update?code=hidevalue', {
+  const send = () => sendReq('POST', '/update', {
     'content-type': 'application/json', authorization: 'Bearer nopublish', cookie: 'a=neither',
     referer: 'https://t.example/previous?msg=onlyhere',
   }, body)
@@ -148,7 +148,7 @@ test('guard holds every method before CONNECT, sends only scrubbed evidence and 
   assert.equal(guard.answer(id, 'allow'), true)
   assert.equal(guard.answer(id, 'allow'), false)
   assert.equal((await pending).status, 200)
-  assert.equal(upstreamHits[0].url, '/update?code=hidevalue')
+  assert.equal(upstreamHits[0].url, '/update')
   assert.equal(upstreamHits[0].body.toString(), body)
   assert.equal(upstreamHits[0].headers.authorization, 'Bearer nopublish')
   for (const method of ['POST', 'GET', 'HEAD', 'OPTIONS']) {
@@ -167,6 +167,32 @@ test('guard holds every method before CONNECT, sends only scrubbed evidence and 
   assert.equal(entries[0].dispatch, 'dispatched')
   assert.ok(entries.slice(1).every(e => e.dispatch === 'not_dispatched' && e.guard?.result === 'deny' && e.blocked))
   assert.doesNotMatch(JSON.stringify(log), /pinpoint|forgotten|hidevalue|nopublish|neither|onlyhere/)
+})
+
+test('guarded URLs and referrers never export credentials or opaque query and path data', async t => {
+  for (const mode of ['observe', 'enforce'] as const) {
+    const guard = new Guard(mode)
+    const { sendReq, log, upstreamHits } = await setupHarness(t, { guard })
+    const canary = '947165'
+    const paths = [
+      '/otp/' + canary, '/session/' + canary, '/verify/' + canary, '/login;key=' + canary,
+      '/%6Ftp/' + canary, '/item%2Fotp%2F' + canary, '/asset%253Ftoken%253D' + canary,
+      '/normal?value=' + canary, '/normal?otp%3D' + canary + '=x', '/item;id=' + canary,
+    ]
+    for (const path of paths) {
+      const res = await sendReq('GET', path)
+      assert.equal(res.status, mode === 'observe' ? 200 : 403)
+    }
+    const next = sendReq('GET', '/asset/37', { referer: 'https://t.example/otp/' + canary })
+    const offer = await nextOffer(guard)
+    assert.equal(offer.request.path, '/asset/37')
+    assert.equal(offer.request.from, undefined)
+    assert.equal(guard.answer(offer.id, 'allow'), true)
+    assert.equal((await next).status, 200)
+    assert.equal(upstreamHits.length, mode === 'observe' ? paths.length + 1 : 1)
+    assert.ok(!JSON.stringify([offer, log]).includes(canary))
+    assert.ok((log as V2Entry[]).slice(0, -1).every(e => e.guard?.result === 'unsupported' && !e.actions.length))
+  }
 })
 
 test('guard rejects unsupported messages and preserves hard controls, including after release', async t => {

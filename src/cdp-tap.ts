@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { page } from './page.ts'
+import { guardedTarget } from './guard-evidence.ts'
 import {
   isDataLikeKey,
   isSensitiveValue,
@@ -287,12 +288,13 @@ function scrubCdpSessionId(raw: unknown): string | undefined {
   return `sid:${sha256Hex(raw).slice(0, 16)}`
 }
 
-export function sanitizeNavUrl(rawUrl: unknown, vault?: SecretVault): string {
+export function sanitizeNavUrl(rawUrl: unknown, vault?: SecretVault, guarded = false): string {
   if (typeof rawUrl !== 'string' || !rawUrl) return ''
   const stripped = rawUrl.trim().replace(/[\u0000-\u001f]+/g, '')
   const parsed = URL.parse(stripped)
   if (!parsed) return '[REDACTED]'
   if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    if (guarded) return guardedTarget(parsed, vault)?.url ?? '[REDACTED]'
     const rawHost = stripped.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0] ?? ''
     if (vault && (vault.scrub(parsed.host).count > 0 || (rawHost && vault.scrub(rawHost).count > 0))) {
       return `${parsed.protocol}//[REDACTED]`
@@ -318,7 +320,7 @@ export type CdpTapOptions = {
   maxEntries?: number
   record?: boolean
   onFileUpload?: () => void
-  privateLive?: boolean
+  guarded?: boolean
 }
 
 export class CdpSessionTap {
@@ -411,7 +413,7 @@ export class CdpSessionTap {
       return
     }
 
-    const privateLive = live && this.opts.privateLive
+    const privateLive = live && this.opts.guarded
     const safeMethod = privateLive && !KNOWN_CDP_METHODS.has(rawMethod) ? '_unknown' : sanitizeCdpMethod(rawMethod)
     this.countMethod(rawMethod, safeMethod)
 
@@ -458,7 +460,7 @@ export class CdpSessionTap {
     }
 
     if (rawMethod === 'Page.navigate' || rawMethod === 'Target.createTarget') {
-      rec.url = sanitizeNavUrl(params.url, this.opts.vault)
+      rec.url = sanitizeNavUrl(params.url, this.opts.vault, this.opts.guarded)
     } else if (rawMethod === 'DOM.setFileInputFiles') {
       rec.files = Array.isArray(params.files)
         ? params.files.filter((f): f is string => typeof f === 'string').slice(0, 32).map(f => truncateUtf8HeadTail(scrubText(f).text, 256))
@@ -498,7 +500,7 @@ export class CdpSessionTap {
         if (this.sealed || connFailed) return
         if (msg.truncated) {
           if (!this.record) return
-          if (this.opts.privateLive && (forceLive || this.opts.isLive())) {
+          if (this.opts.guarded && (forceLive || this.opts.isLive())) {
             this.appendRecord({ t: new Date().toISOString(), conn, method: '_tap.oversized', live: true })
             return
           }

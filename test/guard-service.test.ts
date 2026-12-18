@@ -177,6 +177,28 @@ const ready = async (mode = 'enforce') => {
   return root
 }
 
+test('guarded authentication navigation stays out of offers, HTTP, CDP, HUD and shots even in observe', async () => {
+  const root = await ready('observe')
+  const agent = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${root}/cdp`, { headers })
+  const page = agent.contexts()[0].pages()[0]
+  await page.goto('http://site.test/otp/748592')
+  await delay(700)
+  const surfaces = []
+  for (const path of ['/page', '/log?after=0', '/cdp-log?after=0', '/view/activity', '/shots?after=0']) {
+    const result = await api('GET', root + path)
+    assert.equal(result.status, 200)
+    surfaces.push(result.body)
+  }
+  assert.doesNotMatch(JSON.stringify(surfaces), /748592/)
+  assert.equal((await api('GET', root + '/screenshot')).status, 403)
+  await page.goto('http://site.test/next')
+  const item = await poll(root)
+  assert.equal(item.request.path, '/next')
+  assert.doesNotMatch(JSON.stringify(item), /748592/)
+  await agent.close()
+  await api('DELETE', root + '?sealed=1')
+})
+
 test('manual control ends the agent, keeps the same page and site limits, and seals on exit', async t => {
   const root = await ready()
   const connect = (rest: string) => chromium.connectOverCDP(`ws://127.0.0.1:${port}${root}${rest}`, { headers, timeout: 5000 })

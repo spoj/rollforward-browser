@@ -13,6 +13,7 @@ import {
 } from './shared/hosts.ts'
 import { page } from './page.ts'
 import { Guard, HOLD_MS, type GuardLog } from './guard.ts'
+import { guardedTarget } from './guard-evidence.ts'
 import {
   DESC_V,
   EXTRACTOR_V,
@@ -674,9 +675,12 @@ export function startProxy(
     const { req, url, seq, t, arrival, liveAtStart, genAtStart } = ctx
     const { kind } = extra
     const hdrs = extra.effectiveHeaders ?? req.headers
-    // On guarded manual sessions even the URL path may contain newly typed
-    // credentials. Keep accounting, not URL, referrer, body or override details.
-    if (guard && (liveAtStart || isLateLive(liveAtStart, genAtStart))) {
+    // Keep only accounting for manual or unverifiable targets. Omitting just
+    // the body still leaks credentials in paths, resources and referrers.
+    const live = liveAtStart || isLateLive(liveAtStart, genAtStart)
+    const target = guard && !live ? guardedTarget(url, vault) : undefined
+    if (guard && !target) {
+      const reason = live ? 'live' : arrival.isAuth ? 'auth-url' : 'unsupported-target'
       const method = arrival.sem.wireMethod
       return {
         descV: DESC_V, redactV: REDACT_V, extractorV: EXTRACTOR_V,
@@ -684,17 +688,17 @@ export function startProxy(
         scheme: url?.protocol === 'https:' ? 'https' : 'http', authority: '', url: '/', path: '/',
         method, effectiveMethod: method, methodSource: 'wire', isWrite: arrival.isWrite,
         ...(liveAtStart && { live: true }), prefixBytes: 0, bodyComplete: false, decodeComplete: false,
-        completeness: { transport: 'not-read', decode: 'none', extract: 'none', reasons: ['live'] },
-        actions: [], reqOmitted: 'live',
+        completeness: { transport: 'not-read', decode: 'none', extract: 'none', reasons: [reason] },
+        actions: [], ...(reason !== 'unsupported-target' && { reqOmitted: reason }),
       }
     }
-    const sanUrl = url ? sanitizeUrl(url) : sanitizeUrl(req.url ?? '/')
+    const sanUrl = target ?? sanitizeUrl(url ?? req.url ?? '/')
     const dest = sanitizeDest(hdrs)
     const navMode = typeof hdrs['sec-fetch-mode'] === 'string' ? hdrs['sec-fetch-mode'].toLowerCase() : ''
     const isDocumentNav = dest === 'document' || (!dest && (navMode === 'navigate' || (!navMode && typeof hdrs.accept === 'string' && /\btext\/html\b/i.test(hdrs.accept))))
     const logoutNav = extra.dispatched !== false && !extra.fallbackReason && kind === 'http' && isDocumentNav && url ? isLogoutUrl(url.href) : false
-    const from = typeof hdrs.referer === 'string' && hdrs.referer && (!guard || /^https?:\/\//i.test(hdrs.referer))
-      ? sanitizeUrl(hdrs.referer).url : undefined
+    const from = typeof hdrs.referer === 'string' && hdrs.referer
+      ? (guard ? guardedTarget(hdrs.referer, vault) : sanitizeUrl(hdrs.referer))?.url : undefined
     const prefixBuf = extra.prefixBuf ?? Buffer.alloc(0)
     const transport = extra.transport ?? 'not-read'
     const bodyComplete = extra.bodyComplete ?? false
@@ -783,6 +787,11 @@ export function startProxy(
   const report = (start: number, result: GuardLog['result'], id?: string): GuardLog => ({
     mode: guard!.mode, result, ...(id && { id }), ms: Math.round(performance.now() - start),
   })
+
+  const observeProjection = (guard: Guard, safe: SafeRequestProjection, startMs: number) => {
+    const slot = safe.decodeComplete && !safe.reqOmitted ? guard.begin(startMs) : undefined
+    return slot?.offer(forGuard(safe)) ? report(startMs, 'observe', slot.id) : report(startMs, 'unsupported')
+  }
 
   // Enforce never pipes the request. Only fixed-size messages fit the contract;
   // reject a stream rather than inspecting a prefix and releasing its tail.
@@ -1069,9 +1078,7 @@ export function startProxy(
       // with response evidence or a later live generation.
       const observe = () => {
         if (life !== 'inflight' || guard.generation !== ctx.generation || !req.complete) return
-        const safe = project()
-        const slot = guard.begin(startMs)
-        guardLog = slot?.offer(forGuard(safe)) ? report(startMs, 'observe', slot.id) : report(startMs, 'unsupported')
+        guardLog = observeProjection(guard, project(), startMs)
       }
       req.once('end', observe)
     }
@@ -1144,10 +1151,7 @@ export function startProxy(
     })
 
     if (guard?.manual) guardLog = report(startMs, 'manual')
-    else if (guard) {
-      const slot = guard.begin(startMs)
-      guardLog = slot?.offer(forGuard(safe)) ? report(startMs, 'observe', slot.id) : report(startMs, 'unsupported')
-    }
+    else if (guard) guardLog = observeProjection(guard, safe, startMs)
     if (closed()) {
       settle({ status: 503, blocked: 'session closed' })
       return socket.destroy()

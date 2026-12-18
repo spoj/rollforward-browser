@@ -8,6 +8,7 @@ import { chromium, type Browser, type Page } from 'playwright-core'
 import { CdpSessionTap, sanitizeNavUrl, type CdpEntry } from './cdp-tap.ts'
 import { page } from './page.ts'
 import type { Guard } from './guard.ts'
+import { guardedTarget } from './guard-evidence.ts'
 import {
   ByteBudget,
   startProxy,
@@ -202,7 +203,7 @@ export class BrowserSession {
       vault: this.vault,
       isLive: () => this.isLiveOrCooldown(),
       record: this.auditV2.cdp !== false,
-      privateLive: Boolean(this.guard),
+      guarded: Boolean(this.guard),
       onFileUpload: () => this.scheduleShot(undefined, 'file-upload'),
     })
   }
@@ -493,10 +494,11 @@ export class BrowserSession {
   }
 
   private async isSafeForShot(p: Page): Promise<boolean> {
-    if (isAuthUrl(p.url())) return false
+    const unsafe = (url: string) => this.guard ? !guardedTarget(url, this.vault) : isAuthUrl(url)
+    if (unsafe(p.url())) return false
     const check = Promise.all(
       p.frames().map(async f => {
-        if (isAuthUrl(f.url())) return true
+        if (unsafe(f.url())) return true
         return (await f.locator('input[type=password]:visible').count()) > 0
       }),
     ).then(hits => !hits.some(Boolean))
@@ -521,7 +523,7 @@ export class BrowserSession {
       this.lastShotAt = Date.now()
       if (this.lastJpeg?.equals(jpeg)) return
       this.lastJpeg = jpeg
-      const sanUrl = scrubDeep(sanitizeNavUrl(urlBefore, this.vault), this.vault)
+      const sanUrl = scrubDeep(sanitizeNavUrl(urlBefore, this.vault, Boolean(this.guard)), this.vault)
       this.shots.push({
         seq: ++this.shotSeq,
         at: new Date().toISOString(),
@@ -621,13 +623,18 @@ export class BrowserSession {
   }
 
   async screenshot() {
-    return await this.pw!.contexts()[0].pages().at(-1)!.screenshot()
+    const p = this.pw!.contexts()[0].pages().at(-1)!
+    const url = p.url()
+    if (this.guard && !await this.isSafeForShot(p)) throw Object.assign(new Error('private page'), { status: 403 })
+    const image = await p.screenshot()
+    if (this.guard && p.url() !== url) throw Object.assign(new Error('page changed'), { status: 409 })
+    return image
   }
 
   async page() {
     const p = this.pw!.contexts()[0].pages().at(-1)!
     await p.waitForLoadState('load')
-    return { url: p.url(), password: await p.isVisible('input[type=password]') }
+    return { url: this.guard ? sanitizeNavUrl(p.url(), this.vault, true) : p.url(), password: await p.isVisible('input[type=password]') }
   }
 
   async reload() {
