@@ -122,6 +122,10 @@ export class Guard {
     })
   }
 
+  abandon(id: string) {
+    this.pending.get(id)?.finish('cancelled')
+  }
+
   answer(id: string, action: 'allow' | 'deny'): boolean {
     const item = this.pending.get(id)
     if (!item?.delivered || this.phase !== 'agent') return false

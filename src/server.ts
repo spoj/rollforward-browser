@@ -6,6 +6,7 @@ import os from 'node:os'
 import { domainToASCII } from 'node:url'
 import { BrowserSession, podman, type SealSnapshot } from './browser.ts'
 import { blocklist, isBlocked, loadBlocklists } from './blocklists.ts'
+import { Guard } from './guard.ts'
 import { ByteBudget, type AuditV2Config, type Site, type V2Entry } from './proxy.ts'
 import {
   MAX_DISALLOW_RULES,
@@ -215,15 +216,37 @@ function validateStorageState(raw: unknown): void {
 }
 
 // A site's lists and headers are checked here, as one that the proxy can't use would end the service, every client's sessions with it.
-async function open(spec: any, client: typeof clients[number], opts?: { v4?: boolean }) {
+async function open(spec: any, client: typeof clients[number], version: 3 | 4 | 5) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw fail(400, 'request body must be an object')
   validateStorageState(spec.state)
   const { site } = spec
   if (!site || typeof site !== 'object' || Array.isArray(site)) {
     throw fail(400, 'hosts, except, hardExcept and via.hosts: names such as sso.example.com, or *.example.com for any under it')
   }
+  let guard: Guard | undefined
+  if (version === 5) {
+    const g = spec.guard
+    if (g?.v !== 1 || (g.mode !== 'enforce' && g.mode !== 'observe') || Object.keys(g).length !== 2) {
+      throw fail(400, 'guard: expected v1 enforce or observe')
+    }
+    if (spec.audit !== true || spec.auditV2?.v !== 2 || !isValidSiteName(site.siteName) ||
+        site.open || spec.open || site.probe || spec.probe || !site.hosts?.length) {
+      throw fail(400, 'guard requires an audited, named and bounded website session')
+    }
+    if (site.start_url !== undefined) {
+      const url = typeof site.start_url === 'string' && URL.parse(site.start_url)
+      if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw fail(400, 'invalid start_url')
+    }
+    if (site.headers !== undefined && (!site.headers || typeof site.headers !== 'object' || Array.isArray(site.headers) ||
+        Object.entries(site.headers).some(([k, v]) => typeof v !== 'string' || /^(content-length|transfer-encoding|trailer)$/i.test(k)))) {
+      throw fail(400, 'invalid site headers')
+    }
+    guard = new Guard(g.mode)
+  } else if (spec.guard !== undefined) {
+    throw fail(400, 'guard requires /v5/sessions')
+  }
   const strictCeiling = Boolean(
-    opts?.v4 ||
+    version >= 4 ||
       site.disallow !== undefined ||
       site.hardExcept !== undefined ||
       site.httpsOnlyExternal !== undefined,
@@ -273,6 +296,7 @@ async function open(spec: any, client: typeof clients[number], opts?: { v4?: boo
     new BrowserSession(id, `${runDir}/${id}`, label, siteCfg, spec.audit === true, {
       auditV2,
       byteBudget,
+      guard,
     }),
     { client: client.name, phase: 'starting' as Phase },
   )
@@ -282,6 +306,7 @@ async function open(spec: any, client: typeof clients[number], opts?: { v4?: boo
   } catch (e) {
     sessions.delete(id)
     await reapSession(s)
+    if (guard) throw fail(502, 'browser startup failed')
     throw e
   }
   if (s.phase !== 'starting' || !sessions.has(id) || shuttingDown) {
@@ -300,6 +325,7 @@ async function open(spec: any, client: typeof clients[number], opts?: { v4?: boo
   }, ttl))
   return {
     id,
+    ...(guard && { guard: { v: 1, mode: guard.mode } }),
     cdp: `/sessions/${id}/cdp`,
     view: `/sessions/${id}/view`,
     seal: `/sessions/${id}/seal`,
@@ -311,15 +337,16 @@ async function open(spec: any, client: typeof clients[number], opts?: { v4?: boo
 }
 
 async function route(req: http.IncomingMessage, res: http.ServerResponse) {
+  const url = URL.parse(req.url!, 'http://x')
+  if (url && (url.pathname === '/v5/sessions' || url.pathname.includes('/guard'))) res.setHeader('cache-control', 'no-store')
   if (shuttingDown) throw fail(503, 'shutting down')
   const hash = crypto.hash('sha256', req.headers.authorization ?? '', 'buffer')
   const client = clients.find(c => crypto.timingSafeEqual(c.hash, hash))
   if (!client) throw fail(401, 'bad key')
-  const url = URL.parse(req.url!, 'http://x')
   if (!url) throw fail(400, 'invalid url')
   const { pathname, searchParams } = url
   if (pathname === '/capabilities' && req.method === 'GET') {
-    return json(res, 200, { version: VERSION, auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true })
+    return json(res, 200, { version: VERSION, auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true, guardV1: true })
   }
   if (pathname === '/blocked' && req.method === 'GET') {
     if (!blocklist) throw fail(503, 'blocklists not loaded yet')
@@ -329,9 +356,16 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (pathname === '/drained' && req.method === 'GET') {
     return json(res, isDrained(now) ? 200 : 503, { open: sessions.size })
   }
-  if ((pathname === '/sessions' || pathname === '/v4/sessions') && req.method === 'POST') {
+  if ((pathname === '/sessions' || pathname === '/v4/sessions' || pathname === '/v5/sessions') && req.method === 'POST') {
     if (isDraining(now)) throw fail(503, 'updating: try again in a few minutes')
-    return json(res, 201, await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client, { v4: pathname === '/v4/sessions' }))
+    const version = pathname === '/v5/sessions' ? 5 : pathname === '/v4/sessions' ? 4 : 3
+    const result = await open(parseJson(await body(req, MAX_SESSION_OPEN_BYTES)), client, version)
+    if (version === 5 && res.destroyed) {
+      const abandoned = sessions.get(result.id)
+      if (abandoned) await reapSession(abandoned)
+      return
+    }
+    return json(res, 201, result)
   }
   if (pathname === '/sessions' && req.method === 'GET') {
     if (ready) throw fail(503, 'startup cleanup in progress')
@@ -379,6 +413,8 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   // ---- Active-session-only routes ----
   if (s.phase !== 'active') throw fail(410, 'session closed')
 
+  if (rest === '/guard' || rest === '/guard/start') return guardRoute(s, rest, req, res)
+  if (!s.navigationReady) throw fail(409, 'initial navigation required')
   if (rest === '/view' && req.method === 'GET') return res.writeHead(200, { 'content-type': 'text/html' }).end(viewPage)
   if (rest === '/view/activity' && req.method === 'GET') {
     if (s.auditV2.hud === false) throw fail(404, 'activity hud not enabled')
@@ -390,6 +426,11 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     const { hosts } = parseJson(await body(req, MAX_JSON_BODY_BYTES))
     const validHosts = s.site.strictHosts ? strictHostPatterns(hosts) : legacyNames(hosts)
     if (!validHosts) throw fail(400, 'hosts: names such as sso.example.com, or *.example.com for any under it')
+    if (s.guard) {
+      if (s.phase !== 'active' || s.guard.manual) throw fail(409, 'agent control unavailable')
+      if (hosts.some((h: string) => !s.site.hosts.includes(h))) throw fail(400, 'cannot expand guarded hosts')
+      s.guard.cancelAll()
+    }
     s.site.hosts = hosts
     return json(res, 200, { hosts })
   }
@@ -416,6 +457,51 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     }
   }
   throw fail(404, 'no such route')
+}
+
+async function guardRoute(s: Session, rest: string, req: http.IncomingMessage, res: http.ServerResponse) {
+  const guard = s.guard
+  if (!guard) throw fail(404, 'not a guarded session')
+  if (req.method === 'GET' && rest === '/guard') {
+    if (guard.manual) throw fail(409, 'manual control')
+    const ctl = new AbortController()
+    res.once('close', () => ctl.abort())
+    const batch = await guard.poll(ctl.signal)
+    const abandon = () => {
+      if (!res.writableFinished) for (const item of batch.requests) guard.abandon(item.id)
+    }
+    if (res.destroyed) return abandon()
+    res.once('close', abandon)
+    return json(res, 200, batch)
+  }
+  if (req.method !== 'POST') throw fail(404, 'no such route')
+  const input = parseJson(await body(req, 256))
+  if (s.phase !== 'active' || guard.stopped) throw fail(410, 'session closed')
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, 'expected object')
+  if (rest === '/guard/start') {
+    if (Object.keys(input).length) throw fail(400, 'expected empty object')
+    if (res.destroyed) return
+    const abort = () => {
+      if (!res.writableFinished && s.phase === 'active') void sealSession(s).catch(() => {})
+    }
+    res.once('close', abort)
+    try {
+      await s.startNavigation()
+    } catch (e: any) {
+      res.off('close', abort)
+      if (e.status !== 409) abort()
+      throw e
+    }
+    return json(res, 200, { started: true })
+  }
+  const { id, action } = input
+  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id) ||
+      (action !== 'allow' && action !== 'deny') || Object.keys(input).length !== 2) {
+    if (typeof id === 'string') guard.abandon(id)
+    throw fail(400, 'invalid guard answer')
+  }
+  if (res.destroyed || req.socket.destroyed) return guard.abandon(id)
+  return json(res, 200, { accepted: guard.answer(id, action) })
 }
 
 const server = http.createServer((req, res) => route(req, res).catch(e => {
@@ -494,6 +580,10 @@ server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffe
   const isInternalPw = Boolean(s && rest === '/cdp' && s.verifyInternalNonce(req.headers['x-rf-internal']))
   if (!client || !s || s.client !== client.name || !s.wsPath || !(s.phase === 'active' || (s.phase === 'starting' && isInternalPw))) {
     return socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n')
+  }
+
+  if (!isInternalPw && (!s.navigationReady || (s.guard && rest === '/view/drive'))) {
+    return socket.end('HTTP/1.1 409 Conflict\r\nconnection: close\r\n\r\n')
   }
 
   const tapExternalCdp = rest === '/cdp' && !isInternalPw

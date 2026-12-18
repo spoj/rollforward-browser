@@ -69,7 +69,7 @@ Tests: `npm test` (needs the image).
 
 Every request carries `Authorization: Bearer <client-key>`. Sessions belong to the client that opened them; another client's session is a 404 on every session route and websocket, even after its ttl. `/capabilities`, `/blocked` and `/drained` are shared, available to every client. Errors are `{error}` with a status: 400 (a site, hosts, or `auditV2` config the service can't use), 401, 404 (no such session, route or file), 410 (the session was sealed or its ttl ran out), 503 (the blocklists aren't loaded yet, memory ceiling reached, or a new session while the service drains for an update), 500.
 
-`GET /capabilities` → 200 `{version: "0.4.0", auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true}`.
+`GET /capabilities` → 200 `{version: "0.4.1", auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true, guardV1: true}`.
 
 `POST /v4/sessions` (v0.4.0 ceiling-enabled session creation with strict hostname admission/matching) and `POST /sessions` (legacy v0.3.8-compatible route; preserves permissive hostname matching when `disallow`, `hardExcept`, and `httpsOnlyExternal` are omitted) `{site: {hosts, internalHosts?, start_url?, siteName?, headers?, public?, open?, except?, hardExcept?, disallow?, httpsOnlyExternal?, via?}, state?, ttl_s?, audit?, auditV2?}` → 201 `{id, cdp, view, shots?, seal?, logV2?, cdpLog?, activity?}` (`shots` is present when `audit: true`; `seal`, `logV2`, `cdpLog` and `activity` are present when `auditV2: {v: 2, projection?: "semantic", cdp?: boolean, hud?: boolean, intent?}` is enabled). After `ttl_s` (default 3600) the session seals on its own and remains drainable until `DELETE` or post-TTL GC (`BROWSER_POST_TTL_GC_MS`, default 25 minutes).
 
@@ -119,10 +119,20 @@ A `public` or `open` site's requests go over https only; any other gets a 403 (`
 
 `GET /drained` → 200 once the service, sent SIGUSR2, has had every session collected or drained for 30 minutes; 503 before, with `{open}`, the total sessions not yet collected across all clients.
 
+## Guarded website sessions
+
+Only use `POST /v5/sessions` for a protected run. Do not retry on an older route. Send the v4 body with nonempty `site.hosts`, the website's catalog ID in `site.siteName`, `audit: true`, `auditV2: {v: 2}` and **top-level** `guard: {v: 1, mode: "enforce" | "observe"}`. Not for open sign-in or probes. Legacy routes refuse a guard. The response echoes `guard` and includes the usual session paths. The proxy is protected from construction, but the first navigation is deferred. Register the session, start polling, then `POST /sessions/:id/guard/start` with `{}` once. Wait for `{started: true}` before using CDP or live view. Failed initial navigation (including HTTP 4xx/5xx) seals the session. Guarded host updates may remove but not add patterns, and invalidate outstanding holds.
+
+- `GET /sessions/:id/guard` waits up to 10 seconds for `{requests: [{id, remainingMs, request}]}`. Keep one poll outstanding. Each poll delivers up to eight requests once; answer in parallel, not by waiting for the whole batch. Each request is the v1 sanitized projection and sequence from the v2 audit extractor, including method overrides, templated URL, completeness and optional scrubbed preview (2 KiB per request, 256 KiB/session). No response or screenshot. Query values, secrets and other facts may be unavailable; never infer permission from missing evidence.
+- `POST /sessions/:id/guard` with `{id, action: "allow" | "deny"}` → `{accepted: boolean}`. An answer applies only to this session and this single pending ID, never to another request with a similar projection. Stale/unknown answers are not accepted. Acceptance isn't proof of delivery upstream.
+- **Enforce:** even GETs and redirects require a decision. No upstream request until the entire body has been captured and allowed. The browser enforces 2,000 ms from proxy request arrival through capture, queueing and receipt of the answer, using its own monotonic clock. It rechecks site policy and expiry at dispatch. Unsupported messages (including streaming uploads, over 64 KiB, opaque or truncated evidence, WebSocket upgrades), over-capacity holds (64 per session), cancellations and missing or late decisions fail closed. Hard host, transport and audit limits always apply.
+- **Observe:** traffic streams normally. The proxy offers the request at upload completion, not after receiving a response. No business verdict can block or release network traffic. Unsupported or late observations may be missing.
+- V2 HTTP rows include `guard: {mode, id?, result, ms}` (result: `allow`, `deny`, `timeout`, `cancelled`, `unsupported`, `observe` or `manual`). Check `dispatch` and status separately; an uncertain outcome requires reconciliation, not automatic resubmission.
+
 ## Notes for clients
 
 - Playwright's `page.request` / `context.request` run in the agent's own process, not in the browser: they would leave from the agent's sandbox, not through this proxy. To use the page's cookies, fetch inside the page: `page.evaluate(u => fetch(u).then(r => r.text()), url)`.
-- The proxy keeps to the site's host policy, not to reads: whatever the session's login may do on its site, the browser may do. Every request is in `log`, with `live` when a person drove it.
+- Without an enforcing guard the proxy keeps to the site's host policy, not to reads: whatever the session's login may do on its site, the browser may do. Every request is in `log`, with `live` when a person drove it.
 - Pages see a browser without passkeys: no `PublicKeyCredential`, and `navigator.credentials.get` or `create` with `publicKey` fails at once with `NotAllowedError`, as when a person cancels. A passkey needs a window of the browser's own, for Windows Hello, a security key or a phone, which a headless browser never shows, so a page asking for one, such as Microsoft's sign-in for an account that has one, would wait for good; this way it signs in another way, such as a password or an authenticator app.
 
 ## License

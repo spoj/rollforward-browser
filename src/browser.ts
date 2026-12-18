@@ -7,6 +7,7 @@ import path from 'node:path'
 import { chromium, type Browser, type Page } from 'playwright-core'
 import { CdpSessionTap, sanitizeNavUrl, type CdpEntry } from './cdp-tap.ts'
 import { page } from './page.ts'
+import type { Guard } from './guard.ts'
 import {
   ByteBudget,
   startProxy,
@@ -129,6 +130,7 @@ export const cdpVersion = (sock: string, timeoutMs = 2_000) => new Promise<strin
 })
 
 export type BrowserSessionOptions = {
+  guard?: Guard
   auditV2?: AuditV2Config
   byteBudget?: ByteBudget
   sealTimeoutMs?: number
@@ -157,6 +159,8 @@ export class BrowserSession {
   internalNonce: string
   vault: SecretVault
   cdpTap: CdpSessionTap
+  readonly guard?: Guard
+  private navigation: 'waiting' | 'starting' | 'ready'
 
   private opts: BrowserSessionOptions
   private lastShotAt = 0
@@ -186,6 +190,8 @@ export class BrowserSession {
     this.auditV2 = opts.auditV2 ?? { v: 2, cdp: true, hud: true }
     this.audit = audit || this.auditV2.shots === true
     this.opts = opts
+    this.guard = opts.guard
+    this.navigation = this.guard ? 'waiting' : 'ready'
     this.cdpSocket = `${dir}/cdp.sock`
     this.container = `rollforward-browser-${id}`
     this.internalNonce = crypto.randomBytes(16).toString('hex')
@@ -353,6 +359,7 @@ export class BrowserSession {
       if (state) this.vault.ingestStorageState(state)
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 })
       const proxyOpts = {
+        guard: this.guard,
         vault: this.vault,
         getCdpCursor: () => this.cdpTap.currentCursor,
         isLiveOrCooldown: () => this.isLiveOrCooldown(),
@@ -420,7 +427,7 @@ export class BrowserSession {
         ctx.on('page', p => { watch(p); this.scheduleShot(p, 'nav') })
         for (const p of ctx.pages()) watch(p)
       }
-      if (this.site.start_url) {
+      if (!this.guard && this.site.start_url) {
         const p = ctx.pages()[0] ?? await step(ctx.newPage())
         await step(p.goto(this.site.start_url, { waitUntil: 'commit', timeout: remaining() }))
       }
@@ -430,6 +437,30 @@ export class BrowserSession {
       }
       await this.seal().catch(() => {})
       throw e
+    }
+  }
+
+  get navigationReady() { return this.navigation === 'ready' }
+
+  // Guarded creation returns first, so the client can register the session
+  // and start polling before even the first navigation reaches the proxy.
+  async startNavigation() {
+    if (!this.guard || this.navigation !== 'waiting' || this.stopped) {
+      throw Object.assign(new Error('session already started'), { status: 409 })
+    }
+    this.navigation = 'starting'
+    try {
+      const ctx = this.pw!.contexts()[0]
+      if (this.site.start_url) {
+        const p = ctx.pages()[0] ?? await ctx.newPage()
+        const response = await p.goto(this.site.start_url, { waitUntil: 'commit', timeout: 30_000 })
+        if (!response || response.status() >= 400) throw new Error('navigation refused')
+      }
+      if (this.stopped) throw new Error('session stopped')
+      this.navigation = 'ready'
+    } catch {
+      // Playwright errors may include the full URL.
+      throw Object.assign(new Error('initial navigation failed'), { status: 502 })
     }
   }
 
@@ -531,6 +562,7 @@ export class BrowserSession {
 
   private async doSeal(): Promise<SealSnapshot> {
     this.stopCtl.abort()
+    this.guard?.stop()
     clearTimeout(this.shotTimer)
     this.shotTimer = undefined
     this.destroyActiveUpgrades(false)
