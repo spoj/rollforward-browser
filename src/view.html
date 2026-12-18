@@ -53,6 +53,7 @@ const hud = $('hud'), hudBar = $('hud-bar'), hudSummary = $('hud-summary'), hudC
 const params = new URLSearchParams(location.search)
 const guarded = false
 const initialDrive = !guarded && params.has('drive')
+const sid = guarded ? params.get('sid') : null
 let ws, nextId, pending, targets, current, session, meta, pinned = false, showGen = 0, driving = initialDrive, typed = ''
 
 const send = (method, params = {}, sessionId) => new Promise(resolve => {
@@ -64,7 +65,12 @@ const send = (method, params = {}, sessionId) => new Promise(resolve => {
 
 function connect() {
   nextId = 1, pending = new Map(), targets = new Map(), current = session = null, pinned = false, showGen++
-  const sock = new WebSocket(new URL(driving ? 'view/drive' : 'view/watch', location.href).href.replace(/^http/, 'ws'))
+  const endpoint = new URL(driving ? 'view/drive' : 'view/watch', location.href)
+  if (sid) {
+    endpoint.searchParams.set('sid', sid)
+    if (driving) endpoint.searchParams.set('manual', '1')
+  }
+  const sock = new WebSocket(endpoint.href.replace(/^http/, 'ws'))
   ws = sock
   sock.onopen = () => {
     if (sock !== ws) return
@@ -202,6 +208,7 @@ async function pollHud() {
   hudInFlight = true
   try {
     const u = new URL('view/activity', location.href)
+    if (sid) u.searchParams.set('sid', sid)
     u.searchParams.set('httpAfter', String(hudHttpCursor))
     u.searchParams.set('cdpAfter', String(hudCdpCursor))
     const res = await fetch(u.href, { cache: 'no-store' })
@@ -301,5 +308,14 @@ driveButton.onclick = () => {
   connect()
 }
 driveButton.hidden = params.has('watch') || initialDrive
+// RF already got an explicit click for this particular session. A link, stale
+// frame, different origin, watch-only view or second message cannot opt in.
+if (sid && params.has('drive') && !params.has('watch') && params.get('manual') === '1' && parent !== window) {
+  addEventListener('message', e => {
+    if (e.source !== parent || e.origin !== location.origin || e.data?.type !== 'rf-manual-control' ||
+        e.data.sid !== sid || driving || driveButton.disabled) return
+    driveButton.onclick()
+  })
+}
 connect()
 </script>

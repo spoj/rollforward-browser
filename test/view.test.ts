@@ -58,6 +58,10 @@ function boot(search = '', guarded = false) {
     setTimeout: () => 1,
     clearTimeout: () => {},
   })
+  const parent = {}
+  let message: ((e: unknown) => void) | undefined
+  Object.assign(ctx, { parent, window: {}, addEventListener: (event: string, fn: (e: unknown) => void) => { if (event === 'message') message = fn } })
+  ctx.location.origin = 'http://localhost'
   vm.runInContext(guarded ? script.replace('const guarded = false', 'const guarded = true') : script, ctx)
   ws.readyState = FakeWS.OPEN
   ws.onopen()
@@ -67,8 +71,32 @@ function boot(search = '', guarded = false) {
     recv({ id: req.id, result: { sessionId } })
   }
   const flush = () => new Promise(r => setImmediate(r))
-  return { sent, buttons, elements, getWs: () => ws, FakeWS, recv, ackAttach, flush }
+  const confirm = (sid: string, origin = 'http://localhost', source = parent) =>
+    message?.({ data: { type: 'rf-manual-control', sid }, origin, source })
+  return { sent, buttons, elements, getWs: () => ws, FakeWS, recv, ackAttach, flush, confirm }
 }
+
+test('only the same-origin parent of this exact frame can relay its one prior confirmation', () => {
+  const { getWs, confirm, elements } = boot('?drive&sid=guard-2&manual=1', true)
+  const watcher = getWs()
+  assert.equal(watcher.url, 'ws://localhost/sessions/s1/view/watch?sid=guard-2')
+  confirm('guard-1')
+  confirm('guard-2', 'http://elsewhere.test')
+  confirm('guard-2', undefined, {})
+  assert.equal(getWs(), watcher)
+  confirm('guard-2')
+  const driver = getWs()
+  assert.equal(driver.url, 'ws://localhost/sessions/s1/view/drive?sid=guard-2&manual=1')
+  confirm('guard-2')
+  assert.equal(getWs(), driver)
+  elements.drive.onclick()
+  confirm('guard-2')
+  assert.equal(getWs(), driver)
+  assert.equal(elements.drive.disabled, true)
+  const watchOnly = boot('?watch&drive&sid=guard-2&manual=1', true)
+  watchOnly.confirm('guard-2')
+  assert.match(watchOnly.getWs().url, /watch\?sid=guard-2$/)
+})
 
 test('guarded views require a click even on ?drive, explain the exception and never reconnect after manual', () => {
   const { elements, getWs, FakeWS } = boot('?drive', true)

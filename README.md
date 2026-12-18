@@ -131,6 +131,8 @@ Only use `POST /v5/sessions` for a protected run. Do not retry on an older route
 
 ### Full manual control
 
+A host that already displays the takeover warning can embed the guarded page with `?drive&sid=ID&manual=1`. It still starts as a watcher. Only the same-origin parent can relay that specific click, once the frame loads, with `postMessage({type:'rf-manual-control', sid:ID}, location.origin)`. The frame binds its socket and activity requests to `sid` and adds `manual=1` on the drive socket. Neither a URL alone nor a message to a watch-only frame opts in. The host must recheck the signed-in person and session on upgrade.
+
 Only the authorized owner should be offered `view/drive`. The caller authenticates that person and must stop agent input and bind the handoff to the exact session. The guarded view requires an explicit click even with `?drive`. A new drive attempt fences the agent's CDP connections, including pending opens, and cancels holds. While a file transfer or other page operation is in progress the service instead returns 409. Only a successful upgrade enters manual mode.
 
 **Manual actions and page background activity on that same page skip business decisions.** This includes delayed work from scripts already running. Site restrictions still apply. No second driver, agent CDP, file operations, reload or other agent control is admitted. Watch-only connections still work. Manual traffic is excluded from guard offers and screenshots; the audit retains status and command kinds, not manual URLs, input or script fingerprints. Disconnecting ends the session, including on an abrupt disconnect. Drain and reconcile the session before opening a fresh protected browser. There is no return to agent control in this one.
