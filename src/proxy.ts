@@ -78,6 +78,7 @@ export type LateOutcomeEntry = {
   rec: 'http_end'
   ref: number
   t: string
+  dispatch?: 'dispatched' | 'unknown'
   status?: number
   reqBytes?: number
   resBytes?: number
@@ -977,6 +978,8 @@ export function startProxy(
           rec: 'http_end',
           ref: emittedN,
           t: new Date().toISOString(),
+          // A locally generated 502 is not evidence of upstream delivery.
+          ...(guard && { dispatch: headerMs === undefined ? 'unknown' as const : 'dispatched' as const }),
           ...(status > 0 && { status }),
           reqBytes: total(),
           resBytes,

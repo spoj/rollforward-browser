@@ -131,6 +131,8 @@ Only use `POST /v5/sessions` for a protected run. Do not retry on an older route
 - Guarded session responses use `Cache-Control: no-store` and fixed public errors. Use `log?after=0` or `log?v=2` for full audit entries; plain `log` and DELETE return only the legacy HTTP fields.
 - V2 HTTP rows include `guard: {mode, id?, result, ms}` (result: `allow`, `deny`, `timeout`, `cancelled`, `unsupported`, `observe` or `manual`). Check `dispatch` and status separately; an uncertain outcome requires reconciliation, not automatic resubmission.
 
+If an incomplete guarded HTTP row precedes response headers, its dispatch is initially unknown. Match the later `http_end.ref` to the original `n`: `dispatch: "dispatched"` means the proxy received upstream headers, not that the business operation succeeded. A local error without those headers leaves delivery unknown.
+
 ### Full manual control
 
 A host that already displays the takeover warning can embed the guarded page with `?drive&sid=ID&manual=1`. It still starts as a watcher. Only the same-origin parent can relay that specific click, once the frame loads, with `postMessage({type:'rf-manual-control', sid:ID}, location.origin)`. The frame binds its socket and activity requests to `sid` and adds `manual=1` on the drive socket. Neither a URL alone nor a message to a watch-only frame opts in. The host must recheck the signed-in person and session on upgrade.

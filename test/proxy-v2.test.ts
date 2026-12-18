@@ -731,6 +731,29 @@ test('A2-02: vault secrets equal to fixed V2Entry keys or site hostname never cr
   assert.equal(entry.bodyPreview?.includes('secret-val'), true)
 })
 
+test('a late guarded outcome confirms dispatch only if the origin supplied response headers', async t => {
+  const guard = new Guard('enforce')
+  const { sendReq, setHandler, log } = await setupHarness(t, { guard, streamTimeoutMs: 25 }, { siteName: 'catalog' })
+  for (const headers of [true, false]) {
+    setHandler((_req, res) => { setTimeout(() => {
+      if (headers) res.writeHead(201).end('created')
+      else res.destroy()
+    }, 80) })
+    const path = headers ? '/confirmed' : '/lost'
+    const pending = sendReq('POST', path, { 'content-type': 'application/json' }, '{"action":"save"}')
+    const { id } = await nextOffer(guard)
+    assert.equal(guard.answer(id, 'allow'), true)
+    assert.equal((await pending).status, headers ? 201 : 502)
+    const first = log.find((e): e is V2Entry => !e.rec && e.guard?.id === id)
+    assert.equal(first?.dispatch, 'unknown')
+    assert.equal(first?.incomplete, true)
+    const end = log.find(e => e.rec === 'http_end' && e.ref === first?.n)
+    assert.ok(end && end.rec === 'http_end')
+    assert.equal(end.status, headers ? 201 : 502)
+    assert.equal(end.dispatch, headers ? 'dispatched' : 'unknown')
+  }
+})
+
 test('A2-19: slow request whose headers arrive after streamTimeoutMs reports final HTTP status in http_end', async t => {
   const { sendReq, setHandler, log } = await setupHarness(t, { streamTimeoutMs: 50 })
   setHandler((_req, res) => {
