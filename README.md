@@ -69,7 +69,7 @@ Tests: `npm test` (needs the image).
 
 Every request carries `Authorization: Bearer <client-key>`. Sessions belong to the client that opened them; another client's session is a 404 on every session route and websocket, even after its ttl. `/capabilities`, `/blocked` and `/drained` are shared, available to every client. Errors are `{error}` with a status: 400 (a site, hosts, or `auditV2` config the service can't use), 401, 404 (no such session, route or file), 410 (the session was sealed or its ttl ran out), 503 (the blocklists aren't loaded yet, memory ceiling reached, or a new session while the service drains for an update), 500.
 
-`GET /capabilities` → 200 `{version: "0.4.1", auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true, guardV1: true}`.
+`GET /capabilities` → 200 `{version: "0.5.0", auditV2: 2, seal: true, activity: true, ceiling: true, sessionsV4: true, guardV1: true}`.
 
 `POST /v4/sessions` (v0.4.0 ceiling-enabled session creation with strict hostname admission/matching) and `POST /sessions` (legacy v0.3.8-compatible route; preserves permissive hostname matching when `disallow`, `hardExcept`, and `httpsOnlyExternal` are omitted) `{site: {hosts, internalHosts?, start_url?, siteName?, headers?, public?, open?, except?, hardExcept?, disallow?, httpsOnlyExternal?, via?}, state?, ttl_s?, audit?, auditV2?}` → 201 `{id, cdp, view, shots?, seal?, logV2?, cdpLog?, activity?}` (`shots` is present when `audit: true`; `seal`, `logV2`, `cdpLog` and `activity` are present when `auditV2: {v: 2, projection?: "semantic", cdp?: boolean, hud?: boolean, intent?}` is enabled). After `ttl_s` (default 3600) the session seals on its own and remains drainable until `DELETE` or post-TTL GC (`BROWSER_POST_TTL_GC_MS`, default 25 minutes).
 
